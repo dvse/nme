@@ -45,6 +45,7 @@ nme_machine_sun4_zs nme_machine_sun4 zs
 nme_host_gtk_display nme_host_gtk display
 nme_host_rfb_display nme_host_rfb display
 nme_host_sdl_display nme_host_sdl display
+nme_host_plan9_display nme_host_plan9 display
 nme_host_bsd_bpf nme_host_bsd bpf
 nme_host_openvpn_socket_link nme_host_openvpn socket_link
 nme_host_openvpn_socket_server nme_host_openvpn_socket server

@@ -40,7 +40,7 @@ _TME_RCSID("$Id: threads-fiber.c,v 1.18 2010/06/05 19:10:28 fredette Exp $");
 #include <tme/threads.h>
 #include <tme/events.h>
 #include <stdlib.h>
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) && !defined(__plan9__)
 #include <emscripten/fiber.h>
 #endif
 #include <setjmp.h>
@@ -69,7 +69,7 @@ struct tme_fiber_thread {
   struct tme_fiber_thread *state_next;
   struct tme_fiber_thread **state_prev;
 
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) && !defined(__plan9__)
   emscripten_fiber_t tme_fiber_context;
   char tme_fiber_asyncify_stack[1024];
   char tme_fiber_c_stack[4096]  __attribute__((aligned(16)));
@@ -143,7 +143,7 @@ static int tme_fiber_thread_exiting;
 static inline void tme_fiber_convert(tme_fiber_thread_t *thread) {
   thread->tme_fiber_thread_func = NULL;
   if(thread_mode&NME_THREADS_COOP) {
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) && !defined(__plan9__)
     emscripten_fiber_init_from_current_context(&thread->tme_fiber_context,
 					       thread->tme_fiber_asyncify_stack,
 					       sizeof(thread->tme_fiber_asyncify_stack));
@@ -159,7 +159,7 @@ static inline void tme_fiber_create(tme_fiber_thread_t *thread,
   thread->tme_fiber_thread_func_private = func_private;
   thread->tme_fiber_thread_func = func;
   if(thread_mode&NME_THREADS_COOP) {
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) && !defined(__plan9__)
     emscripten_fiber_init(&thread->tme_fiber_context,
 			  func,
 			  func_private,
@@ -180,7 +180,7 @@ static jmp_buf tme_fiber_dispatcher_jmp;
 
 static inline void tme_fiber_switch(tme_fiber_thread_t *old_thread,
 				    tme_fiber_thread_t *new_thread) {
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) && !defined(__plan9__)
   emscripten_fiber_swap(&old_thread->tme_fiber_context,
 			&new_thread->tme_fiber_context);
 #elif defined(WIN32)
@@ -438,6 +438,9 @@ tme_fiber_dispatch(volatile int passes)
   _tme_fiber_thread_dispatch_number++;
 }
 
+/* the polls skipped by the main loop, see below: */
+static unsigned int _tme_fiber_polls_skipped;
+
 /* this is the main loop iteration function: */
 void
 tme_fiber_main_iter(void *unused)
@@ -462,13 +465,23 @@ tme_fiber_main_iter(void *unused)
 	    || tme_fiber_main_events->max_event >= 0);
   }
 
-  /* otherwise, the timeout list is not empty: */
-  else if(tme_fiber_thread_blocked.tme_fiber_thread_timeout >
+  /* otherwise, the timeout list is not empty.  it is sorted, so its
+     head is the earliest timeout (the minimum kept in
+     tme_fiber_thread_blocked misses a thread that went back to sleep
+     after it was computed, such as a periodic timer, and the main loop
+     then slept past that timer): */
+  else if(tme_fiber_threads_timeout->tme_fiber_thread_timeout >
 	  (now = tme_fiber_get_time())) {
-    now = tme_fiber_thread_blocked.tme_fiber_thread_timeout - now;
+    now = tme_fiber_threads_timeout->tme_fiber_thread_timeout - now;
     /* set the timeout time: */
     timeout.tv_sec = TME_TIME_GET_SEC(now);
     timeout.tv_usec = TME_TIME_GET_USEC(now % TME_FRAC_PER_SEC);
+  }
+
+  /* otherwise, a timeout has already passed: */
+  else {
+    timeout.tv_sec = 0;
+    timeout.tv_usec = 0;
   }
 
   /* if there are runnable threads, make this a poll: */
@@ -476,7 +489,34 @@ tme_fiber_main_iter(void *unused)
     timeout.tv_sec = 0;
     timeout.tv_usec = 0;
   }
-  
+
+  /* otherwise, a wait is made a whole number of milliseconds, rounded
+     up: hyperplan9's select() (the sysroot's musl, through poll())
+     waits whole milliseconds and drops what is left over, so a wait of
+     less than one became a poll, and this loop came round to poll
+     again and again until the time had passed (on arm64, where each
+     time is several system calls, some 600,000 a second with the
+     guest idle).  the thread that waits wakes at most a millisecond
+     late: */
+  else if (timeout.tv_usec % 1000 != 0) {
+    timeout.tv_usec += 1000 - (timeout.tv_usec % 1000);
+    if (timeout.tv_usec >= 1000000) {
+      timeout.tv_sec++;
+      timeout.tv_usec -= 1000000;
+    }
+  }
+
+  /* a poll while threads are runnable comes after every instruction
+     burst of a CPU and seldom finds anything, but costs system calls:
+     where select() is emulated (hyperplan9's Plan 9 targets) one for
+     each file descriptor and more, some 65,000 a second while a guest
+     computed.  such a poll is made only every 16th time; a wait that
+     may block is always made: */
+  if (tme_fiber_threads_runnable != NULL
+      && (++_tme_fiber_polls_skipped % 16) != 0) {
+    rc = 0;
+  }
+  else
   rc = (tme_fiber_main_events->max_event >= 0) ?
     (event_wait(tme_fiber_main_events->es, &timeout, esr, SIZE(esr))) :
     (tme_fiber_main_events->max_event);
@@ -753,7 +793,7 @@ tme_fiber_threads_init()
 {
   int num = TME_NUM_EVENTS;
   
-#if !defined(__EMSCRIPTEN__) && !defined(WIN32)
+#if (!defined(__EMSCRIPTEN__) || defined(__plan9__)) && !defined(WIN32)
   thread_mode &= ~NME_THREADS_COOP;
 #endif
   /* there are no threads: */

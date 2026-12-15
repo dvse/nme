@@ -990,6 +990,9 @@ struct tme_sparc {
   union tme_value64 tme_sparc_timing_loop_start;
   union tme_value64 tme_sparc_timing_loop_finish;
 
+  /* the recode chain status (always present; zero without recode): */
+  tme_uint8_t _tme_sparc_recode_status;
+
 #if TME_HAVE_RECODE
 
   /* the recode IC: */
@@ -1024,8 +1027,6 @@ struct tme_sparc {
   tme_recode_ras_entry_t _tme_sparc_recode_chain_ras[16];
   tme_uint32_t _tme_sparc_recode_chain_ras_pointer;
 
-  /* the chain status: */
-  tme_uint8_t _tme_sparc_recode_status;
 
   /* the recode cacheable source memories: */
   struct tme_sparc_recode_cacheable tme_sparc_recode_cacheables[TME_SPARC_RECODE_CACHEABLES_MAX];

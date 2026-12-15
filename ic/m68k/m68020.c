@@ -132,7 +132,8 @@ _tme_m68020_exception(struct tme_m68k *ic)
 {
   tme_uint32_t exceptions;
   /* one 16-bit word for each 16-bit internal register word in the format 0xB frame: */
-  tme_uint8_t raw_state[(1 + 2 + 4 + 2 + 3 + 18) * sizeof(tme_uint16_t)], *raw;
+  static tme_uint8_t raw_state[(1 + 2 + 4 + 2 + 3 + 18) * sizeof(tme_uint16_t)];
+  tme_uint8_t *raw;
   unsigned int raw_avail, raw_used;
   struct tme_m68k_fmtB fmtB;
   unsigned int flags;

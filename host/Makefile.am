@@ -17,4 +17,4 @@ endif
 
 include $(top_srcdir)/modules.mk
 
-SUBDIRS = gtk rfb sdl bsd openvpn tun netmap
+SUBDIRS = gtk rfb sdl bsd openvpn tun netmap plan9

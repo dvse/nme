@@ -954,7 +954,7 @@ tme_eth_connections_new(struct tme_element *element,
 /* initialize the ethernet interface and start it up (should be called last): */
 int tme_eth_init(struct tme_element *element, 
 		 struct tme_ethernet *eth,
-		 uintptr_t hand,
+		 tme_uintptr_t hand,
   		 unsigned int sz, 
 		 void *data)
 {

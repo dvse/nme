@@ -34,7 +34,9 @@
 /* includes: */
 #include <tme/threads.h>
 #include <tme/events.h>
+#if TME_HAVE_RECODE
 #include <tme/recode.h>
+#endif
 
 #ifdef TME_THREADS_POSIX
 pthread_attr_t *attrp;
@@ -44,7 +46,7 @@ int thread_mode;
 tme_rwlock_t tme_rwlock_suspere;
 
 /* use recode if available and defer redispatch if requested: */
-#ifndef TME_HAVE_RECODE
+#if !TME_HAVE_RECODE
 tme_uint8_t enable_recode = 0;
 #elif defined(WIN32)
 tme_uint8_t enable_recode = (TME_RECODE_SIZE_GUEST_MAX >= TME_RECODE_SIZE_128) ? (0) : (TME_RECODE_ENABLE | TME_RECODE_REDISPATCH);
@@ -640,7 +642,7 @@ int tme_thread_event_wait(struct tme_event_set *es, const struct timeval *tv, st
 void tme_threads_init(int mode) {
   thread_mode=mode;
   if(mode & NME_THREADS_ENABLE) {
-#ifdef TME_THREADS_POSIX
+#if defined(TME_THREADS_POSIX) && defined(HAVE_PTHREAD_SETSCHEDPARAM)
     int policy;
     struct sched_param param;
     if(pthread_getschedparam(pthread_self(), &policy, &param) &&

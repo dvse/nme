@@ -64,10 +64,12 @@ _tme_ms_mssystems5_delta(int delta, tme_uint8_t *d0)
     d0[2] = TME_MIN(delta, 0x7f);
   }
 
-  else if (delta <= (char) 0x8f) {
+  /* (signed: char is unsigned on some hosts, where this made every
+     move of 1..143 a move of 224 the other way) */
+  else if (delta <= (tme_int8_t) 0x8f) {
     d0[0] = 0x90;
-    delta -= (char) 0x90;
-    d0[2] = TME_MAX(delta, (char) 0x90);
+    delta -= (tme_int8_t) 0x90;
+    d0[2] = TME_MAX(delta, (tme_int8_t) 0x90);
   }
 
   else {
@@ -84,6 +86,7 @@ _tme_ms_mssystems5_events(struct tme_serial_ms *serial_ms,
 {
   tme_uint8_t packet[5], byte0;
   unsigned int buttons;
+  int delta_x, delta_y, step_x, step_y;
 
   for (; count-- > 0; event++) {
 
@@ -107,21 +110,33 @@ _tme_ms_mssystems5_events(struct tme_serial_ms *serial_ms,
     }
 
     /* put in the deltas.  in the MouseSystems protocol, a negative
-       y delta corresponds to "down" mouse movement: */
-    _tme_ms_mssystems5_delta(event->tme_mouse_event_delta_x,
-			     &packet[1]);
-    _tme_ms_mssystems5_delta(-event->tme_mouse_event_delta_y,
-			     &packet[2]);
+       y delta corresponds to "down" mouse movement.  the mouse buffer
+       merges events, so a move can be longer than a packet carries:
+       it takes as many packets as it needs (it used to be cut short).
+       only a packet's first pair of deltas is used: SunOS 4.1.1
+       takes no more (a packet of 127 and 1 moves its pointer 127): */
+    delta_x = event->tme_mouse_event_delta_x;
+    delta_y = -event->tme_mouse_event_delta_y;
+    do {
+      step_x = TME_MAX(TME_MIN(delta_x, 0x7f), (tme_int8_t) 0x90);
+      step_y = TME_MAX(TME_MIN(delta_y, 0x7f), (tme_int8_t) 0x90);
+      _tme_ms_mssystems5_delta(step_x,
+			       &packet[1]);
+      _tme_ms_mssystems5_delta(step_y,
+			       &packet[2]);
+      delta_x -= step_x;
+      delta_y -= step_y;
 
-    /* put in the first byte: */
-    packet[0] = byte0;
+      /* put in the first byte: */
+      packet[0] = byte0;
 
-    /* copy the packet into the serial buffer: */
-    tme_serial_buffer_copyin(&serial_ms->tme_serial_ms_serial_buffer,
-			     packet,
-			     sizeof(packet),
-			     TME_SERIAL_DATA_NORMAL,
-			     TME_SERIAL_COPY_FULL_IS_OVERRUN);
+      /* copy the packet into the serial buffer: */
+      tme_serial_buffer_copyin(&serial_ms->tme_serial_ms_serial_buffer,
+			       packet,
+			       sizeof(packet),
+			       TME_SERIAL_DATA_NORMAL,
+			       TME_SERIAL_COPY_FULL_IS_OVERRUN);
+    } while (delta_x != 0 || delta_y != 0);
   }
 
   return (TME_OK);

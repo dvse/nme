@@ -1685,7 +1685,14 @@ tme_sun_cgthree(struct tme_element *element, const char * const *args, char **_o
   sunfb->tme_sunfb_flags
     |= (TME_SUNFB_FLAG_BT458_CMAP_PACKED
 	| TME_SUNFB_FLAG_BT458_BYTE_D0_D7);
-  sunfb->tme_sunfb_bus_signal_int = TME_BUS_SIGNAL_INT(5);
+  /* the SBus cgthree, like the SBus bwtwo, uses priority seven
+     interrupts: its FCode PROM (501-1415) gives priority seven, and
+     SunOS 4.1.4 attaches "cgthree0 at SBus slot 1 0x0 pri 7" and
+     takes its vertical retrace interrupt there.  at priority five, the
+     le0's, the interrupt that OpenWindows enables was never taken by
+     the cgthree driver, so it was never cleared, and SunOS printed
+     "iobus level 5 interrupt not serviced" for ever: */
+  sunfb->tme_sunfb_bus_signal_int = TME_BUS_SIGNAL_INT(7);
 
   /* if the generic initialization fails: */
   rc = tme_sunfb_new(sunfb, args, _output);

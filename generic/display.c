@@ -304,6 +304,13 @@ tme_display_update(void *disp) {
   int rc;
   
   display = (struct tme_display *)disp;
+
+  /* if the display has an update function, call it first: it takes
+     the host's input, which the callouts below then pass on in this
+     same update, not a frame later: */
+  rc = (display->tme_display_update) ?
+    (*display->tme_display_update)(display) :
+    (TME_OK);
   
   tme_mutex_lock(&display->tme_display_mutex);
 
@@ -346,11 +353,6 @@ tme_display_update(void *disp) {
   }
 
   tme_mutex_unlock(&display->tme_display_mutex);
-
-  /* if the display has an update function, call it: */
-  rc = (display->tme_display_update) ?
-    (*display->tme_display_update)(display) :
-    (TME_OK);
 
   return rc;
 }

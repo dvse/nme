@@ -246,7 +246,11 @@ _tme_keyboard_key_event(int state, tme_keyboard_keyval_t key, struct tme_display
 	tme_event.tme_keyboard_event_modifiers |= 1 << i;
   tme_event.tme_keyboard_event_keyval
     = key;
-  tme_event.tme_keyboard_event_time = tme_thread_get_time();
+  /* the keyboard buffer's times are milliseconds (they were the
+     thread time, nanoseconds here, which wrap in a 32-bit time every
+     4.3 seconds: the keyboard's 80 ms test of a modifier's release
+     then passed or failed by chance, and a let-go Shift stayed down): */
+  tme_event.tme_keyboard_event_time = TME_TIME_GET_MSEC(tme_thread_get_time());
 
   /* lock the mutex: */
   tme_mutex_lock(&display->tme_display_mutex);

@@ -64,7 +64,7 @@ AC_CHECK_PROG([OBJCOPY], [objcopy], [objcopy], [])
 AC_CHECK_PROG([HEXDUMP], [hexdump], [hexdump], [])
 
 dnl Possible host types and optional versions to test for (higher versions preferred when multiple options given)
-TME_HOST_TYPES="gtk4 gtk3 rfb sdl3 sdl2 tun bsd openvpn netmap"
+TME_HOST_TYPES="gtk4 gtk3 rfb sdl3 sdl2 tun bsd openvpn netmap plan9"
 AC_SUBST(TME_HOST_TYPES)
 
 AC_ARG_ENABLE(hosts,
@@ -269,6 +269,10 @@ AM_CONDITIONAL([HAVE_SDL], [test "x${have_sdl3}" = xyes || test "x${have_sdl2}" 
 PKG_CHECK_MODULES([RFB], [libvncclient libvncserver], [have_rfb=$enable_rfb], [have_rfb=no])
 
 AM_CONDITIONAL([HAVE_RFB], [test "x${have_rfb}" = xyes])
+
+dnl The Plan 9 display (hyperplan9's POSIX C library, with p9_syscalls.h):
+AC_CHECK_HEADER([p9_syscalls.h], [have_plan9=$enable_plan9], [have_plan9=no])
+AM_CONDITIONAL([HAVE_PLAN9], [test "x${have_plan9}" = xyes])
 
 if test "x${have_tap_header}" = xyes || test "x${WIN32}" != x; then
    have_openvpn=$enable_openvpn
@@ -1269,6 +1273,7 @@ AC_CONFIG_FILES([Makefile
           host/Makefile
           host/gtk/Makefile
           host/rfb/Makefile
+          host/plan9/Makefile
           host/sdl/Makefile
           host/bsd/Makefile
           host/tun/Makefile

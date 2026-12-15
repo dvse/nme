@@ -112,7 +112,8 @@ static void
 _tme_m68010_exception(struct tme_m68k *ic)
 {
   tme_uint32_t exceptions;
-  tme_uint8_t raw_state[19 * sizeof(tme_uint16_t)], *raw;
+  static tme_uint8_t raw_state[19 * sizeof(tme_uint16_t)];
+  tme_uint8_t *raw;
   unsigned int raw_avail, raw_used;
   struct tme_m68k_fmt8 fmt8;
   unsigned int flags;

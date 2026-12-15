@@ -30,6 +30,9 @@ endif
 if HAVE_SDL
 nme_PREOPEN += -dlopen ${top_builddir}/host/sdl/nme_host_sdl.la
 endif
+if HAVE_PLAN9
+nme_PREOPEN += -dlopen ${top_builddir}/host/plan9/nme_host_plan9.la
+endif
 if HAVE_BSD
 nme_PREOPEN += -dlopen ${top_builddir}/host/bsd/nme_host_bsd.la
 endif

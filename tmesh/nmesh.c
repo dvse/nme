@@ -44,7 +44,7 @@ _TME_RCSID("$Id: nmesh.c,v 1.4 2009/08/30 17:06:38 fredette Exp $");
 #include <SDL3/SDL_main.h>
 #endif
 #include <tme/events.h>
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) && !defined(__plan9__)
 #include <tme/shlibvar.h>
 #include <emscripten.h>
 #endif
@@ -961,7 +961,7 @@ main(int argc, char **argv)
   /* evaluate pre-threads once (to avoid synchronization problems with init code): */
   if(interactive) printf("%s> ", argv0);
 
-#if defined(__EMSCRIPTEN__) && !defined(NODERAWFS)
+#if defined(__EMSCRIPTEN__) && !defined(__plan9__) && !defined(NODERAWFS)
 #ifdef USE_NODEFS
   // mount the current folder as a NODEFS instance
   // inside of emscripten

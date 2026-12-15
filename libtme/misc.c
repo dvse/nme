@@ -429,6 +429,40 @@ tme_misc_win32_cycles(void)
 }
 #endif
 
+/* the default cycle counter reads the clock itself: in fiber mode
+   tme_thread_get_time() gives the time taken when the running thread
+   last yielded, which stands still until it yields again (and the
+   spin below never ends).  the clock itself may move in coarse steps
+   (on hyperplan9's arm64 target, measured: steps of several
+   milliseconds), and a count that
+   stood still between two steps would make every short spin
+   (tme_misc_cycles_spin_until(), a guest's delay loop) wait for the
+   next step, so in fiber mode each count is at least one more than
+   the last.  the counter is read after every instruction burst and in
+   every delay loop, and where reading the clock is a system call
+   (hyperplan9's arm64 target) that was some 200,000 calls a second,
+   so the clock is read every 64th count, and the counts between go
+   up by one: */
+static tme_time_t
+_tme_misc_def_now(void)
+{
+  static tme_time_t last;
+  static unsigned int reads;
+  tme_time_t now;
+
+  if (thread_mode & NME_THREADS_ENABLE) {
+    return (tme_thread_get_time());
+  }
+  if ((reads++ % 64) == 0) {
+    now = tme_thread_def_time();
+    if (now > last) {
+      last = now;
+      return (now);
+    }
+  }
+  return (++last);
+}
+
 /* this returns the cycle counter rate per millisecond: */
 int tme_misc_cycles_per_sec_spin;
 static union tme_value64
@@ -441,13 +475,13 @@ tme_misc_def_cycles_per_sec(void)
 
   /* sample the cycle counter and the current time: */
   cycles_start = tme_misc_cycles();
-  timeval_start = tme_thread_get_time();
+  timeval_start = _tme_misc_def_now();
 
   /* spin until at least a second has passed: */
   do {
     tme_misc_cycles_per_sec_spin++;
     cycles_finish = tme_misc_cycles();
-    timeval_finish = tme_thread_get_time();
+    timeval_finish = _tme_misc_def_now();
   } while (TME_TIME_GET_SEC(timeval_finish - timeval_start) < 1);
 
   (void) tme_value64_sub(&cycles_finish, &cycles_start);
@@ -462,7 +496,7 @@ tme_misc_def_cycles(void)
 #ifdef TME_HAVE_INT64_T
   tme_time_t now;
 
-  now = tme_thread_get_time();
+  now = _tme_misc_def_now();
   value.tme_value64_uint = now;
   return (value);
 #else  /* !TME_HAVE_INT64_T */
@@ -473,7 +507,7 @@ tme_misc_def_cycles(void)
   tme_uint32_t usec;
 
   /* get the current time: */
-  now = tme_thread_get_time();
+  now = _tme_misc_def_now();
 
   /* make 2^32: */
   two_to_the_thirtysecond = 65536;

@@ -56,6 +56,9 @@ _TME_RCSID("$Id: posix-disk.c,v 1.6 2010/06/05 14:28:57 fredette Exp $");
 #ifdef WIN32
 #include <windows.h>
 #endif
+#include <tme/hash.h>
+#include <fcntl.h>
+#include <stdio.h>
 #ifdef HAVE_STDARG_H
 #include <stdarg.h>
 #else  /* HAVE_STDARG_H */
@@ -69,6 +72,25 @@ _TME_RCSID("$Id: posix-disk.c,v 1.6 2010/06/05 14:28:57 fredette Exp $");
 
 /* disk flags: */
 #define TME_POSIX_DISK_FLAG_RO		TME_BIT(0)
+#define TME_POSIX_DISK_FLAG_OVERLAY	TME_BIT(1)
+
+/* an overlay of the blocks written, over a file that is then never
+   written: the copy-on-write overlay of the Mac port
+   (ports/mac/plan9/p9_sys.cpp in hyperplan9), with its file format
+   "P9COW002": a 24-byte header ("P9COW002", the count of records and
+   the block size as 32-bit and the base file's fingerprint as 64-bit
+   little-endian numbers), then the records, each a 32-bit block
+   number and the block.  a later record of a block replaces an
+   earlier one.  the fingerprint is FNV-1a over the base's size and
+   its first 16 KiB; an overlay of another base is set aside (renamed
+   .old), not used.  every few seconds the blocks written since the
+   last save are added to the file and then the count is updated, so
+   the file is always whole, as of the last save; it is written afresh
+   (to a .tmp file, then renamed) when the disk is unloaded, and when
+   it has grown to twice the blocks it holds: */
+#define TME_POSIX_DISK_COW_BLOCK	(4096)
+#define TME_POSIX_DISK_COW_HEADER	(24)
+#define TME_POSIX_DISK_COW_SAVE_SEC	(5)
 
 /* buffer flags: */
 #define TME_POSIX_DISK_BUFFER_READABLE	TME_BIT(0)
@@ -131,6 +153,13 @@ struct tme_posix_disk_buffer {
 #endif
 };
 
+/* a block of an overlay: */
+struct tme_posix_disk_cow_block {
+  tme_uint32_t tme_posix_disk_cow_block_index;
+  int tme_posix_disk_cow_block_unsaved;
+  tme_uint8_t tme_posix_disk_cow_block_data[TME_POSIX_DISK_COW_BLOCK];
+};
+
 /* a posix disk: */
 struct tme_posix_disk {
 
@@ -167,7 +196,158 @@ struct tme_posix_disk {
   struct stat _tme_posix_disk_stat1;
 #define tme_posix_disk_buffer_agg_pre _tme_posix_disk_stat0.st_size
 #define tme_posix_disk_buffer_agg_post _tme_posix_disk_stat1.st_size
+
+  /* any overlay: its file, its blocks by number, the blocks not yet
+     saved, the records in the file, and the base's fingerprint: */
+  char *tme_posix_disk_cow_path;
+  tme_hash_t tme_posix_disk_cow;
+  unsigned long tme_posix_disk_cow_count;
+  struct tme_posix_disk_cow_block **tme_posix_disk_cow_unsaved;
+  unsigned long tme_posix_disk_cow_unsaved_count;
+  unsigned long tme_posix_disk_cow_unsaved_size;
+  unsigned long tme_posix_disk_cow_records;
+  tme_uint64_t tme_posix_disk_cow_fingerprint;
+  tme_threadid_t tme_posix_disk_cow_thread;
+  int tme_posix_disk_cow_sleeping;
+  struct tme_posix_disk *tme_posix_disk_cow_next;
 };
+
+/* the disks with an overlay, for the save at exit: */
+static struct tme_posix_disk *_tme_posix_disk_cows;
+
+static void _tme_posix_disk_cow_write _TME_P((struct tme_posix_disk *, tme_uint64_t, const tme_uint8_t *, unsigned long));
+
+/* this reads from the base file, and returns how much it read.  (a
+   plain read: NME's thread read may yield, and an overlay save must
+   not be cut short): */
+static unsigned long
+_tme_posix_disk_base_read(struct tme_posix_disk *posix_disk,
+			  tme_uint64_t pos,
+			  tme_uint8_t *data,
+			  unsigned long size)
+{
+  unsigned long done;
+  long n;
+
+  if (lseek(posix_disk->tme_posix_disk_fd, pos, SEEK_SET) < 0) {
+    return (0);
+  }
+  for (done = 0; done < size; done += n) {
+    n = read(posix_disk->tme_posix_disk_fd, data + done, size - done);
+    if (n <= 0) {
+      break;
+    }
+  }
+  return (done);
+}
+
+/* this returns an overlay block, making it from the base if asked: */
+static struct tme_posix_disk_cow_block *
+_tme_posix_disk_cow_block(struct tme_posix_disk *posix_disk,
+			  tme_uint32_t index,
+			  int make)
+{
+  struct tme_posix_disk_cow_block *block;
+
+  block = (struct tme_posix_disk_cow_block *)
+    tme_hash_lookup(posix_disk->tme_posix_disk_cow,
+		    tme_hash_data_from_uint32(index));
+  if (block == NULL && make) {
+    block = tme_new0(struct tme_posix_disk_cow_block, 1);
+    block->tme_posix_disk_cow_block_index = index;
+    _tme_posix_disk_base_read(posix_disk,
+			      (tme_uint64_t) index * TME_POSIX_DISK_COW_BLOCK,
+			      block->tme_posix_disk_cow_block_data,
+			      TME_POSIX_DISK_COW_BLOCK);
+    tme_hash_insert(posix_disk->tme_posix_disk_cow,
+		    tme_hash_data_from_uint32(index),
+		    (tme_hash_data_t) block);
+    posix_disk->tme_posix_disk_cow_count++;
+  }
+  return (block);
+}
+
+/* this reads through the overlay, and returns how much it read: */
+static long
+_tme_posix_disk_cow_read(struct tme_posix_disk *posix_disk,
+			 tme_uint64_t pos,
+			 tme_uint8_t *data,
+			 unsigned long size)
+{
+  struct tme_posix_disk_cow_block *block;
+  tme_uint64_t end;
+  unsigned long done, take, off;
+
+  end = posix_disk->tme_posix_disk_stat.st_size;
+  if (pos >= end) {
+    return (0);
+  }
+  if (size > end - pos) {
+    size = end - pos;
+  }
+  for (done = 0; done < size; done += take) {
+    off = (pos + done) % TME_POSIX_DISK_COW_BLOCK;
+    take = TME_MIN(TME_POSIX_DISK_COW_BLOCK - off, size - done);
+    block = _tme_posix_disk_cow_block(posix_disk, (pos + done) / TME_POSIX_DISK_COW_BLOCK, FALSE);
+    if (block != NULL) {
+      memcpy(data + done, block->tme_posix_disk_cow_block_data + off, take);
+    }
+    else if (_tme_posix_disk_base_read(posix_disk, pos + done, data + done, take) != take) {
+      return (done);
+    }
+  }
+  return (done);
+}
+
+/* this writes into the overlay: */
+static void
+_tme_posix_disk_cow_write(struct tme_posix_disk *posix_disk,
+			  tme_uint64_t pos,
+			  const tme_uint8_t *data,
+			  unsigned long size)
+{
+  struct tme_posix_disk_cow_block *block;
+  tme_uint64_t end;
+  unsigned long done, take, off;
+  static tme_uint8_t base[TME_POSIX_DISK_COW_BLOCK];
+
+  end = posix_disk->tme_posix_disk_stat.st_size;
+  if (pos >= end) {
+    return;
+  }
+  if (size > end - pos) {
+    size = end - pos;
+  }
+  for (done = 0; done < size; done += take) {
+    off = (pos + done) % TME_POSIX_DISK_COW_BLOCK;
+    take = TME_MIN(TME_POSIX_DISK_COW_BLOCK - off, size - done);
+    /* a buffer is written back whole, read-behind and read-ahead
+       included: what is the same as before makes no block: */
+    block = _tme_posix_disk_cow_block(posix_disk, (pos + done) / TME_POSIX_DISK_COW_BLOCK, FALSE);
+    if (block == NULL) {
+      if (_tme_posix_disk_base_read(posix_disk, pos + done, base, take) == take
+	  && memcmp(base, data + done, take) == 0) {
+	continue;
+      }
+      block = _tme_posix_disk_cow_block(posix_disk, (pos + done) / TME_POSIX_DISK_COW_BLOCK, TRUE);
+    }
+    if (memcmp(block->tme_posix_disk_cow_block_data + off, data + done, take) == 0) {
+      continue;
+    }
+    memcpy(block->tme_posix_disk_cow_block_data + off, data + done, take);
+    if (!block->tme_posix_disk_cow_block_unsaved) {
+      block->tme_posix_disk_cow_block_unsaved = TRUE;
+      if (posix_disk->tme_posix_disk_cow_unsaved_count == posix_disk->tme_posix_disk_cow_unsaved_size) {
+	posix_disk->tme_posix_disk_cow_unsaved_size = TME_MAX(64, posix_disk->tme_posix_disk_cow_unsaved_size * 2);
+	posix_disk->tme_posix_disk_cow_unsaved
+	  = tme_renew(struct tme_posix_disk_cow_block *,
+		      posix_disk->tme_posix_disk_cow_unsaved,
+		      posix_disk->tme_posix_disk_cow_unsaved_size);
+      }
+      posix_disk->tme_posix_disk_cow_unsaved[posix_disk->tme_posix_disk_cow_unsaved_count++] = block;
+    }
+  }
+}
 
 /* this frees a buffer: */
 static void
@@ -198,8 +378,19 @@ _tme_posix_disk_buffer_free(struct tme_posix_disk *posix_disk,
   /* otherwise, this buffer is not mmapped: */
   else {
 
+    /* if this buffer is dirty and there is an overlay, it is written
+       there: */
+    if ((buffer->tme_posix_disk_buffer_flags 
+	 & TME_POSIX_DISK_BUFFER_DIRTY)
+	&& posix_disk->tme_posix_disk_cow != NULL) {
+      _tme_posix_disk_cow_write(posix_disk,
+				buffer->tme_posix_disk_buffer_pos,
+				buffer->tme_posix_disk_buffer_data,
+				buffer->tme_posix_disk_buffer_size);
+    }
+
     /* if this buffer is dirty, we need to write it out: */
-    if (buffer->tme_posix_disk_buffer_flags 
+    else if (buffer->tme_posix_disk_buffer_flags 
 	& TME_POSIX_DISK_BUFFER_DIRTY) {
 	    
       /* seek to the buffer's position: */
@@ -354,10 +545,17 @@ _tme_posix_disk_buffer_get(struct tme_posix_disk *posix_disk,
     }
     
     /* otherwise, if this buffer covers any of the positions we want,
-       or if this is the last buffer on the list and we don't have any
-       best free buffer, we need to free this buffer: */
+       or any that a new buffer for them would be filled with, or if
+       this is the last buffer on the list and we don't have any best
+       free buffer, we need to free this buffer.  (a buffer that is not
+       mmapped is a copy: two that overlap disagree, and the one
+       written back last undoes the other's writes, and a read finds
+       the stale one): */
     else if (have_least
 	     || have_most
+	     || (buffer->tme_posix_disk_buffer_pos
+		 < (pos_least - agg_pre) + size_agg
+		 && (pos_least - agg_pre) <= pos_last)
 	     || (buffer->tme_posix_disk_buffer_next == NULL
 		 && buffer_free_nosize == NULL
 		 && buffer_free_sized == NULL)) {
@@ -388,7 +586,10 @@ _tme_posix_disk_buffer_get(struct tme_posix_disk *posix_disk,
     /* try to mmap this region.  if the map fails with more read-ahead
        than is needed to meet the block size, try the map one more
        time with just that needed read-ahead: */
-    data = mmap(NULL,
+    /* (a disk with an overlay is never mapped:) */
+    data = ((posix_disk->tme_posix_disk_cow != NULL)
+	    ? MAP_FAILED
+	    : mmap(NULL,
 		size_agg,
 		PROT_READ
 		| ((posix_disk->tme_posix_disk_flags
@@ -398,8 +599,11 @@ _tme_posix_disk_buffer_get(struct tme_posix_disk *posix_disk,
 		MAP_SHARED,
 		posix_disk->tme_posix_disk_fd,
 		(pos_least
-		 - agg_pre));
-    if (data == MAP_FAILED) {
+		 - agg_pre)));
+    if (data == MAP_FAILED && posix_disk->tme_posix_disk_cow != NULL) {
+      size_agg = (agg_pre + size) + agg_post;
+    }
+    else if (data == MAP_FAILED) {
       size_agg
 	= (((agg_pre + size)
 	    + (posix_disk->tme_posix_disk_block_size - 1))
@@ -461,9 +665,12 @@ _tme_posix_disk_buffer_get(struct tme_posix_disk *posix_disk,
 	  buffer = buffer_free_nosize;
 	}
 
-	/* do the malloced-specific initialization of this buffer: */
+	/* do the malloced-specific initialization of this buffer.  a
+	   buffer for writing is filled too: it is written back whole,
+	   read-behind and read-ahead included, and must not write back
+	   what it never read: */
 	buffer->tme_posix_disk_buffer_flags = 0;
-	if (readable) {
+	{
 	  buffer->tme_posix_disk_buffer_flags
 	    = TME_POSIX_DISK_BUFFER_READABLE;
 
@@ -478,10 +685,15 @@ _tme_posix_disk_buffer_get(struct tme_posix_disk *posix_disk,
 	     read-ahead than is needed to meet the block size, try the
 	     read one more time with just that needed read-ahead: */
 	  for (;;) {
-	    ssize = tme_thread_read(posix_disk->tme_posix_disk_handle,
+	    ssize = ((posix_disk->tme_posix_disk_cow != NULL)
+		     ? _tme_posix_disk_cow_read(posix_disk,
+						pos_least - agg_pre,
+						data,
+						size_agg)
+		     : tme_thread_read(posix_disk->tme_posix_disk_handle,
 				    data,
 				    size_agg,
-				    &posix_disk->tme_posix_disk_mutex);
+				    &posix_disk->tme_posix_disk_mutex));
 	    if (ssize == size_agg) {
 	      break;
 	    }
@@ -544,6 +756,280 @@ _tme_posix_disk_buffer_get(struct tme_posix_disk *posix_disk,
 #undef data
 #undef size
 #undef size_agg
+}
+
+/* little-endian numbers in the overlay file: */
+static void
+_tme_posix_disk_cow_put32(tme_uint8_t *p, tme_uint32_t v)
+{
+  p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24;
+}
+static tme_uint32_t
+_tme_posix_disk_cow_get32(const tme_uint8_t *p)
+{
+  return (p[0] | ((tme_uint32_t) p[1] << 8) | ((tme_uint32_t) p[2] << 16) | ((tme_uint32_t) p[3] << 24));
+}
+
+/* this writes all of a buffer to a file: */
+static int
+_tme_posix_disk_cow_out(int fd, const tme_uint8_t *data, unsigned long size)
+{
+  long n;
+
+  for (; size > 0; data += n, size -= n) {
+    n = write(fd, data, size);
+    if (n <= 0) {
+      return (FALSE);
+    }
+  }
+  return (TRUE);
+}
+
+/* this writes an overlay file's header: */
+static int
+_tme_posix_disk_cow_header(struct tme_posix_disk *posix_disk, int fd, unsigned long records)
+{
+  tme_uint8_t header[TME_POSIX_DISK_COW_HEADER];
+
+  memcpy(header, "P9COW002", 8);
+  _tme_posix_disk_cow_put32(header + 8, records);
+  _tme_posix_disk_cow_put32(header + 12, TME_POSIX_DISK_COW_BLOCK);
+  _tme_posix_disk_cow_put32(header + 16, (tme_uint32_t) posix_disk->tme_posix_disk_cow_fingerprint);
+  _tme_posix_disk_cow_put32(header + 20, (tme_uint32_t) (posix_disk->tme_posix_disk_cow_fingerprint >> 32));
+  return (lseek(fd, 0, SEEK_SET) == 0
+	  && _tme_posix_disk_cow_out(fd, header, sizeof(header)));
+}
+
+/* this writes an overlay file's record of a block: */
+static int
+_tme_posix_disk_cow_record(int fd, struct tme_posix_disk_cow_block *block)
+{
+  tme_uint8_t index[4];
+
+  _tme_posix_disk_cow_put32(index, block->tme_posix_disk_cow_block_index);
+  block->tme_posix_disk_cow_block_unsaved = FALSE;
+  return (_tme_posix_disk_cow_out(fd, index, sizeof(index))
+	  && _tme_posix_disk_cow_out(fd, block->tme_posix_disk_cow_block_data, TME_POSIX_DISK_COW_BLOCK));
+}
+
+/* this writes a record of each block, for tme_hash_foreach: */
+static void
+_tme_posix_disk_cow_record_each(tme_hash_data_t key, tme_hash_data_t value, void *_fd)
+{
+  int *fd;
+
+  fd = (int *) _fd;
+  if (*fd >= 0 && !_tme_posix_disk_cow_record(*fd, (struct tme_posix_disk_cow_block *) value)) {
+    close(*fd);
+    *fd = -1;
+  }
+}
+
+/* this saves the overlay: the blocks written since the last save are
+   added to the file, or, when asked or when the file has grown to
+   twice the blocks it holds, the file is written afresh: */
+static void
+_tme_posix_disk_cow_save(struct tme_posix_disk *posix_disk, int afresh)
+{
+  struct tme_posix_disk_buffer *buffer;
+  char *tmp;
+  unsigned long i;
+  int fd;
+
+  /* the buffers written since they were filled go into the overlay first: */
+  for (buffer = posix_disk->tme_posix_disk_buffers;
+       buffer != NULL;
+       buffer = buffer->tme_posix_disk_buffer_next) {
+    if (buffer->tme_posix_disk_buffer_flags & TME_POSIX_DISK_BUFFER_DIRTY) {
+      _tme_posix_disk_cow_write(posix_disk,
+				buffer->tme_posix_disk_buffer_pos,
+				buffer->tme_posix_disk_buffer_data,
+				buffer->tme_posix_disk_buffer_size);
+      buffer->tme_posix_disk_buffer_flags &= ~TME_POSIX_DISK_BUFFER_DIRTY;
+    }
+  }
+  if (posix_disk->tme_posix_disk_cow_unsaved_count == 0 && !afresh) {
+    return;
+  }
+
+  /* add the blocks written since the last save, then the count: */
+  fd = -1;
+  if (!afresh
+      && posix_disk->tme_posix_disk_cow_records + posix_disk->tme_posix_disk_cow_unsaved_count
+         <= 2 * posix_disk->tme_posix_disk_cow_count + 256
+      && (fd = open(posix_disk->tme_posix_disk_cow_path, O_RDWR)) >= 0
+      && lseek(fd, TME_POSIX_DISK_COW_HEADER
+	       + (off_t) posix_disk->tme_posix_disk_cow_records * (4 + TME_POSIX_DISK_COW_BLOCK),
+	       SEEK_SET) >= 0) {
+    for (i = 0; i < posix_disk->tme_posix_disk_cow_unsaved_count; i++) {
+      if (!_tme_posix_disk_cow_record(fd, posix_disk->tme_posix_disk_cow_unsaved[i])) {
+	break;
+      }
+    }
+    if (i == posix_disk->tme_posix_disk_cow_unsaved_count
+	&& _tme_posix_disk_cow_header(posix_disk, fd, posix_disk->tme_posix_disk_cow_records + i)) {
+      posix_disk->tme_posix_disk_cow_records += i;
+      posix_disk->tme_posix_disk_cow_unsaved_count = 0;
+      close(fd);
+      return;
+    }
+  }
+  if (fd >= 0) {
+    close(fd);
+  }
+
+  /* otherwise, write the file afresh: */
+  tmp = tme_new(char, strlen(posix_disk->tme_posix_disk_cow_path) + 5);
+  sprintf(tmp, "%s.tmp", posix_disk->tme_posix_disk_cow_path);
+  fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd >= 0 && _tme_posix_disk_cow_header(posix_disk, fd, posix_disk->tme_posix_disk_cow_count)) {
+    tme_hash_foreach(posix_disk->tme_posix_disk_cow, _tme_posix_disk_cow_record_each, &fd);
+    if (fd >= 0) {
+      close(fd);
+      if (rename(tmp, posix_disk->tme_posix_disk_cow_path) == 0) {
+	posix_disk->tme_posix_disk_cow_records = posix_disk->tme_posix_disk_cow_count;
+	posix_disk->tme_posix_disk_cow_unsaved_count = 0;
+      }
+    }
+  }
+  else if (fd >= 0) {
+    close(fd);
+  }
+  tme_free(tmp);
+}
+
+/* this reads the overlay file, if it is of this base, else sets it aside: */
+static void
+_tme_posix_disk_cow_load(struct tme_posix_disk *posix_disk)
+{
+  tme_uint8_t header[TME_POSIX_DISK_COW_HEADER], *head;
+  struct tme_posix_disk_cow_block *block;
+  tme_uint64_t fingerprint;
+  tme_uint32_t count, i;
+  unsigned long head_size;
+  char *old;
+  int fd;
+
+  /* the base's fingerprint: FNV-1a over its size and first 16 KiB: */
+  fingerprint = 0xcbf29ce484222325ULL;
+  head = tme_new(tme_uint8_t, 16384);
+  for (i = 0; i < 8; i++) {
+    head[i] = (tme_uint8_t) ((tme_uint64_t) posix_disk->tme_posix_disk_stat.st_size >> (8 * i));
+  }
+  for (i = 0; i < 8; i++) {
+    fingerprint = (fingerprint ^ head[i]) * 0x100000001b3ULL;
+  }
+  head_size = _tme_posix_disk_base_read(posix_disk, 0, head, 16384);
+  for (i = 0; i < head_size; i++) {
+    fingerprint = (fingerprint ^ head[i]) * 0x100000001b3ULL;
+  }
+  tme_free(head);
+  posix_disk->tme_posix_disk_cow_fingerprint = fingerprint;
+
+  fd = open(posix_disk->tme_posix_disk_cow_path, O_RDONLY);
+  if (fd < 0) {
+    return;
+  }
+  if (read(fd, header, sizeof(header)) != sizeof(header)
+      || memcmp(header, "P9COW002", 8) != 0
+      || _tme_posix_disk_cow_get32(header + 12) != TME_POSIX_DISK_COW_BLOCK
+      || _tme_posix_disk_cow_get32(header + 16) != (tme_uint32_t) fingerprint
+      || _tme_posix_disk_cow_get32(header + 20) != (tme_uint32_t) (fingerprint >> 32)) {
+    close(fd);
+    old = tme_new(char, strlen(posix_disk->tme_posix_disk_cow_path) + 5);
+    sprintf(old, "%s.old", posix_disk->tme_posix_disk_cow_path);
+    remove(old);
+    rename(posix_disk->tme_posix_disk_cow_path, old);
+    tme_log(&posix_disk->tme_posix_disk_element->tme_element_log_handle, 0, TME_OK,
+	    (&posix_disk->tme_posix_disk_element->tme_element_log_handle,
+	     _("overlay %s is not of this disk: set aside as %s"),
+	     posix_disk->tme_posix_disk_cow_path, old));
+    tme_free(old);
+    return;
+  }
+  count = _tme_posix_disk_cow_get32(header + 8);
+  block = NULL;
+  for (i = 0; i < count; i++) {
+    if (block == NULL) {
+      block = tme_new0(struct tme_posix_disk_cow_block, 1);
+    }
+    if (read(fd, header, 4) != 4
+	|| read(fd, block->tme_posix_disk_cow_block_data, TME_POSIX_DISK_COW_BLOCK) != TME_POSIX_DISK_COW_BLOCK) {
+      break;
+    }
+    block->tme_posix_disk_cow_block_index = _tme_posix_disk_cow_get32(header);
+    if (tme_hash_lookup(posix_disk->tme_posix_disk_cow,
+			tme_hash_data_from_uint32(block->tme_posix_disk_cow_block_index)) == NULL) {
+      tme_hash_insert(posix_disk->tme_posix_disk_cow,
+		      tme_hash_data_from_uint32(block->tme_posix_disk_cow_block_index),
+		      (tme_hash_data_t) block);
+      posix_disk->tme_posix_disk_cow_count++;
+      block = NULL;
+    }
+    else {
+      memcpy(((struct tme_posix_disk_cow_block *)
+	      tme_hash_lookup(posix_disk->tme_posix_disk_cow,
+			      tme_hash_data_from_uint32(block->tme_posix_disk_cow_block_index)))
+	     ->tme_posix_disk_cow_block_data,
+	     block->tme_posix_disk_cow_block_data,
+	     TME_POSIX_DISK_COW_BLOCK);
+    }
+  }
+  if (block != NULL) {
+    tme_free(block);
+  }
+  posix_disk->tme_posix_disk_cow_records = i;
+  close(fd);
+  tme_log(&posix_disk->tme_posix_disk_element->tme_element_log_handle, 0, TME_OK,
+	  (&posix_disk->tme_posix_disk_element->tme_element_log_handle,
+	   _("overlay %s: %lu blocks"),
+	   posix_disk->tme_posix_disk_cow_path, posix_disk->tme_posix_disk_cow_count));
+}
+
+/* this frees an overlay block, for tme_hash_foreach_remove: */
+static int
+_tme_posix_disk_cow_free_each(tme_hash_data_t key, tme_hash_data_t value, void *unused)
+{
+  tme_free(value);
+  return (TRUE);
+}
+
+/* at exit, every overlay is written afresh, with what the buffers
+   still hold.  (the machine is not running any more, so the disk is
+   not closed under it, as an unload would): */
+static void
+_tme_posix_disk_cow_exit(void)
+{
+  struct tme_posix_disk *posix_disk;
+
+  for (posix_disk = _tme_posix_disk_cows;
+       posix_disk != NULL;
+       posix_disk = posix_disk->tme_posix_disk_cow_next) {
+    if (posix_disk->tme_posix_disk_handle != TME_INVALID_HANDLE) {
+      _tme_posix_disk_cow_save(posix_disk, TRUE);
+    }
+  }
+}
+
+/* the overlay thread, which saves it every few seconds.  (a thread
+   is started again from its beginning each time it runs, as NME's
+   fiber threads are, so whether it was sleeping is kept outside it): */
+static _tme_thret
+_tme_posix_disk_th_cow(struct tme_posix_disk *posix_disk)
+{
+  tme_thread_enter(&posix_disk->tme_posix_disk_mutex);
+  for (;;) {
+    if (posix_disk->tme_posix_disk_cow_sleeping) {
+      posix_disk->tme_posix_disk_cow_sleeping = FALSE;
+      if (posix_disk->tme_posix_disk_handle != TME_INVALID_HANDLE) {
+	_tme_posix_disk_cow_save(posix_disk, FALSE);
+      }
+    }
+    posix_disk->tme_posix_disk_cow_sleeping = TRUE;
+    tme_thread_sleep_yield(TME_TIME_SET_SEC(TME_POSIX_DISK_COW_SAVE_SEC), &posix_disk->tme_posix_disk_mutex);
+  }
+  /* NOTREACHED */
+  tme_thread_exit(&posix_disk->tme_posix_disk_mutex);
 }
 
 /* this returns a read buffer: */
@@ -656,7 +1142,7 @@ _tme_posix_disk_open(struct tme_posix_disk *posix_disk,
   int page_size;
   
   /* open the file: */
-  handle = tme_thread_open(filename, ((flags & TME_POSIX_DISK_FLAG_RO) ? TME_FILE_RO : TME_FILE_RW));
+  handle = tme_thread_open(filename, ((flags & (TME_POSIX_DISK_FLAG_RO | TME_POSIX_DISK_FLAG_OVERLAY)) ? TME_FILE_RO : TME_FILE_RW));
   if (handle == TME_INVALID_HANDLE) {
     tme_output_append_error(_output,
 			    "%s",
@@ -776,6 +1262,15 @@ _tme_posix_disk_close(struct tme_posix_disk *posix_disk)
        buffer = buffer->tme_posix_disk_buffer_next) {
     _tme_posix_disk_buffer_free(posix_disk, buffer);
   }
+
+  /* write any overlay afresh, and let its blocks go: */
+  if (posix_disk->tme_posix_disk_cow != NULL) {
+    _tme_posix_disk_cow_save(posix_disk, TRUE);
+    tme_hash_foreach_remove(posix_disk->tme_posix_disk_cow, _tme_posix_disk_cow_free_each, NULL);
+    posix_disk->tme_posix_disk_cow_count = 0;
+    posix_disk->tme_posix_disk_cow_records = 0;
+    posix_disk->tme_posix_disk_cow_unsaved_count = 0;
+  }
   
   /* close the disk: */
   tme_thread_close(posix_disk->tme_posix_disk_handle);
@@ -845,11 +1340,17 @@ __tme_posix_disk_command(struct tme_posix_disk *posix_disk,
     /* otherwise, if we can open the disk: */
     else if ((rc = _tme_posix_disk_open(posix_disk,
 					filename,
-					flags,
+					flags
+					| (posix_disk->tme_posix_disk_cow != NULL
+					   ? TME_POSIX_DISK_FLAG_OVERLAY
+					   : 0),
 					_output,
 					&posix_disk->tme_posix_disk_mutex)) == TME_OK) {
 
-      /* nothing to do */
+      /* read any overlay of this disk: */
+      if (posix_disk->tme_posix_disk_cow != NULL) {
+	_tme_posix_disk_cow_load(posix_disk);
+      }
     }
   }
 
@@ -1017,6 +1518,7 @@ _tme_posix_disk_connections_new(struct tme_element *element,
 /* the new posix disk function: */
 NME_ELEMENT_SUB_NEW_DECL(host_posix,disk) {
   const char *filename;
+  const char *overlay;
   int flags;
   unsigned long agg_pre;
   unsigned long agg_post;
@@ -1029,6 +1531,7 @@ NME_ELEMENT_SUB_NEW_DECL(host_posix,disk) {
 
   /* check our arguments: */
   filename = NULL;
+  overlay = NULL;
   flags = 0;
   arg_i = 1;
   buffers = TME_POSIX_DISK_BUFFER_DEFAULT_COUNT;
@@ -1051,6 +1554,15 @@ NME_ELEMENT_SUB_NEW_DECL(host_posix,disk) {
     else if (TME_ARG_IS(args[arg_i], "read-only")) {
       flags |= TME_POSIX_DISK_FLAG_RO;
       arg_i++;
+    }
+
+    /* an overlay of the blocks written (the file is then never written): */
+    else if (TME_ARG_IS(args[arg_i], "overlay")
+	     && args[arg_i + 1] != NULL
+	     && overlay == NULL) {
+      overlay = args[arg_i + 1];
+      flags |= TME_POSIX_DISK_FLAG_OVERLAY;
+      arg_i += 2;
     }
 
     /* the buffers count: */
@@ -1101,9 +1613,10 @@ NME_ELEMENT_SUB_NEW_DECL(host_posix,disk) {
 
   if (usage) {
     tme_output_append_error(_output, 
-			    "%s %s file %s [read-only] [buffers %s] [read-behind %s] [read-ahead %s]",
+			    "%s %s file %s [read-only] [overlay %s] [buffers %s] [read-behind %s] [read-ahead %s]",
 			    _("usage:"),
 			    args[0],
+			    _("FILENAME"),
 			    _("FILENAME"),
 			    _("BUFFER-COUNT"),
 			    _("BYTE-COUNT"),
@@ -1127,6 +1640,19 @@ NME_ELEMENT_SUB_NEW_DECL(host_posix,disk) {
   if (rc != TME_OK) {
     tme_free(posix_disk);
     return (rc);
+  }
+
+  /* start any overlay: */
+  if (overlay != NULL) {
+    posix_disk->tme_posix_disk_cow_path = tme_strdup(overlay);
+    posix_disk->tme_posix_disk_cow = tme_hash_new(tme_direct_hash, tme_direct_compare, (tme_hash_data_t) NULL);
+    _tme_posix_disk_cow_load(posix_disk);
+    if (_tme_posix_disk_cows == NULL) {
+      atexit(_tme_posix_disk_cow_exit);
+    }
+    posix_disk->tme_posix_disk_cow_next = _tme_posix_disk_cows;
+    _tme_posix_disk_cows = posix_disk;
+    tme_thread_create(&posix_disk->tme_posix_disk_cow_thread, (tme_thread_t) _tme_posix_disk_th_cow, posix_disk);
   }
 
   /* allocate the buffers: */

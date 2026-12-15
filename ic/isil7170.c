@@ -136,6 +136,15 @@ struct tme_isil7170 {
   /* if nonzero, the interrupt the timer thread is sleeping for: */
   tme_uint8_t tme_isil7170_timer_sleeping;
 
+  /* when the timer thread's next periodic interrupt is due, and its
+     period: */
+  tme_time_t tme_isil7170_timer_due;
+  tme_uint32_t tme_isil7170_timer_period;
+
+  /* nonzero while a periodic interrupt waits for the guest to take
+     the one before it: */
+  tme_uint8_t tme_isil7170_timer_held;
+
   /* the interrupt mask: */
   tme_uint8_t tme_isil7170_int_mask;
 
@@ -303,6 +312,7 @@ _tme_isil7170_th_timer(struct tme_isil7170 *isil7170)
 {
   tme_uint8_t int_mask;
   tme_uint32_t sleep_usec;
+  tme_time_t due, now_due;
 #ifdef TME_ISIL7170_TRACK_INT_RATE
   tme_time_t now;
 #endif /* TME_ISIL7170_TRACK_INT_RATE */
@@ -349,11 +359,22 @@ _tme_isil7170_th_timer(struct tme_isil7170 *isil7170)
 
 #endif /* TME_ISIL7170_TRACK_INT_RATE */
 
-      /* update the interrupt register: */
-      isil7170->tme_isil7170_regs[TME_ISIL7170_REG_INT] |= int_mask;
+      /* an interrupt that comes while the guest has not yet taken the
+	 last one would be lost with it (one interrupt for two ticks),
+	 and the guest's clock would lose the tick: it waits until the
+	 guest has taken the last one: */
+      isil7170->tme_isil7170_timer_held
+	= ((isil7170->tme_isil7170_regs[TME_ISIL7170_REG_INT]
+	    & TME_ISIL7170_INT_PENDING)
+	   && (int_mask & isil7170->tme_isil7170_int_mask));
+      if (!isil7170->tme_isil7170_timer_held) {
 
-      /* callout to update our interrupt signal: */
-      _tme_isil7170_callout(isil7170);
+	/* update the interrupt register: */
+	isil7170->tme_isil7170_regs[TME_ISIL7170_REG_INT] |= int_mask;
+
+	/* callout to update our interrupt signal: */
+	_tme_isil7170_callout(isil7170);
+      }
     }
 
     /* get the interrupt mask: */
@@ -374,6 +395,7 @@ _tme_isil7170_th_timer(struct tme_isil7170 *isil7170)
     /* otherwise, all periodic interrupts are masked.  wait until one
        of them is not: */
     else {
+      isil7170->tme_isil7170_timer_held = FALSE;
       tme_cond_wait_yield(&isil7170->tme_isil7170_cond_timer,
 			  &isil7170->tme_isil7170_mutex);
       continue;
@@ -382,8 +404,39 @@ _tme_isil7170_th_timer(struct tme_isil7170 *isil7170)
     /* we are sleeping: */
     isil7170->tme_isil7170_timer_sleeping = int_mask;
 
+    /* sleep until the next interrupt is due.  it is due a period
+       after the last one was due, not a period after the last one
+       came: a host that wakes this thread late would otherwise slow
+       the guest's clock by every late wakeup.  an interrupt that is
+       late comes half a period after the last, not at once, so that
+       the guest takes each and its clock catches up at twice the
+       real rate (faster, the guest saw its time race: SunOS's window
+       system, for one, takes the mouse as still after ten ticks
+       without motion).  one that waits for the guest keeps its time.
+       more than a second behind (the host did not run this program
+       for that long, or the machine was paused), start again from
+       now: the guest's clock loses that time, and does not run at
+       twice the real rate for seconds to make it up (which, for one,
+       made SunOS repeat a key that was not held long).  (the hosts
+       here wake this program up to 0.9 s late now and then: with
+       less than a second allowed, an idle guest's clock ran at 70%
+       of the real rate): */
+    due = isil7170->tme_isil7170_timer_due
+      + (isil7170->tme_isil7170_timer_held ? 0 : TME_TIME_SET_USEC(sleep_usec));
+    now_due = tme_thread_get_time();
+    if (sleep_usec != isil7170->tme_isil7170_timer_period
+	|| due + TME_TIME_SET_SEC(1) < now_due
+	|| due > now_due + TME_TIME_SET_USEC(sleep_usec)) {
+      due = now_due + TME_TIME_SET_USEC(sleep_usec);
+    }
+    isil7170->tme_isil7170_timer_due = due;
+    isil7170->tme_isil7170_timer_period = sleep_usec;
+
     /* sleep: */
-    tme_thread_sleep_yield(TME_TIME_SET_USEC(sleep_usec), &isil7170->tme_isil7170_mutex);
+    tme_thread_sleep_yield((due > now_due + TME_TIME_SET_USEC(sleep_usec / 2)
+			    ? due - now_due
+			    : TME_TIME_SET_USEC(sleep_usec / 2)),
+			   &isil7170->tme_isil7170_mutex);
     
   }
   /* NOTREACHED */

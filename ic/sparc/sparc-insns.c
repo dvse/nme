@@ -179,6 +179,7 @@ TME_SPARC_FORMAT3(tme_sparc32_wrpsr, tme_uint32_t)
   tme_uint32_t insn;
   unsigned int cwp;
   unsigned int cwp_offset;
+  unsigned int ipl;
 
   TME_SPARC_INSN_PRIV;
 
@@ -442,6 +443,30 @@ TME_SPARC_FORMAT3(tme_sparc32_wrpsr, tme_uint32_t)
 		   | TME_SPARC32_PSR_CWP);
   value = (value & mask_writable) | (ic->tme_sparc32_ireg_psr & ~mask_writable);
   ic->tme_sparc32_ireg_psr = value;
+
+  /* if this write unmasks an interrupt that is already asserted (it
+     lowers PIL below the interrupt's level, or sets ET), the interrupt
+     is taken after this instruction, as the processor takes it, and
+     not when the instruction burst ends.  a kernel's splx() is often
+     followed by code that does without protection what an interrupt
+     handler also does, counting on that interrupt having been taken
+     (SunOS 4.1.4's bwrite() of a delayed write sets B_DONTNEED in
+     b_flags with a load, or and store after the disk's strategy
+     routine returns): taken up to an instruction burst later, the
+     disk's interrupt could fall between that load and store, and the
+     store put back the B_BUSY that biodone() had cleared; the buffer
+     stayed busy for good and every process that wanted it slept: */
+  ipl = tme_memory_atomic_read8(&ic->tme_sparc_external_ipl,
+				&ic->tme_sparc_external_ipl_rwlock,
+				sizeof(tme_uint8_t));
+  if (ipl >= TME_SPARC_IPL_MIN
+      && (value & TME_SPARC32_PSR_ET)
+      && (ipl == TME_SPARC_IPL_NMI
+	  || ipl > TME_FIELD_MASK_EXTRACTU(value, TME_SPARC32_PSR_PIL))) {
+    tme_memory_atomic_write_flag(&ic->tme_sparc_external_flag, TRUE);
+    ic->_tme_sparc_instruction_burst_remaining = 0;
+    ic->_tme_sparc_instruction_burst_other = TRUE;
+  }
 
   /* redispatch, since the executor may have cached information
      derived from the PSR (for example, default data ASI, ITLB, etc.)

@@ -33,7 +33,7 @@
 
 /* includes: */
 #include <tme/threads.h>
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) && !defined(__plan9__)
 #include <emscripten.h>
 #endif
 
@@ -82,7 +82,7 @@ _tme_thret nmesh_threads_run(void) {
   tme_thread_enter(tme_threads.tme_threads_mutex);
   
   /* Run the main loop */
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) && !defined(__plan9__)
   if(thread_mode & NME_THREADS_ENABLE)
     // Receives a function to call and some user data to provide it.
     emscripten_request_animation_frame_loop(tme_threads.tme_threads_run, tme_threads.tme_threads_arg);
