@@ -72,6 +72,9 @@ struct tme_posix_serial {
   /* our writer thread condition: */
   tme_cond_t tme_posix_serial_cond_writer;
 
+  /* our control thread condition (for break clearing on endpoints without TIOCMGET): */
+  tme_cond_t tme_posix_serial_cond_ctrl;
+
   /* our writer thread: */
   tme_threadid_t tme_posix_serial_thread_writer;
 
@@ -224,6 +227,7 @@ _tme_posix_serial_th_ctrl(struct tme_posix_serial *serial)
 
   /* loop forever: */
   for (;;) {
+    int no_modem_lines = FALSE;
     ctrl = (serial->tme_posix_serial_ctrl_callout
 	    & ~(TME_SERIAL_CTRL_CTS
 		| TME_SERIAL_CTRL_DCD
@@ -257,31 +261,44 @@ _tme_posix_serial_th_ctrl(struct tme_posix_serial *serial)
       ctrl |= TME_SERIAL_CTRL_RI;
     }
 #else
-    /* get the modem state of the input device: */
-    if (ioctl(serial->tme_posix_serial_hand_in, TIOCMGET, &modem_state) < 0) {
-      modem_state = 0;
-    }
-
-    /* if the output device is different, get the modem state of the
-       output device and merge it in: */
-    if (serial->tme_posix_serial_hand_out
-	!= serial->tme_posix_serial_hand_in) {
-      if (ioctl(serial->tme_posix_serial_hand_out, TIOCMGET, &modem_state_out) < 0) {
-	modem_state_out = 0;
+    {
+      int rc_in, rc_out = -1;
+      /* get the modem state of the input device: */
+      rc_in = ioctl(serial->tme_posix_serial_hand_in, TIOCMGET, &modem_state);
+      if (rc_in < 0) {
+        modem_state = 0;
       }
-      modem_state &= ~(TIOCM_DTR | TIOCM_RTS | TIOCM_CTS);
-      modem_state |= modem_state_out & ~(TIOCM_CD | TIOCM_RI | TIOCM_DSR);
+
+      /* if the output device is different, get the modem state of the
+         output device and merge it in: */
+      if (serial->tme_posix_serial_hand_out
+          != serial->tme_posix_serial_hand_in) {
+        rc_out = ioctl(serial->tme_posix_serial_hand_out, TIOCMGET, &modem_state_out);
+        if (rc_out < 0) {
+          modem_state_out = 0;
+        }
+        modem_state &= ~(TIOCM_DTR | TIOCM_RTS | TIOCM_CTS);
+        modem_state |= modem_state_out & ~(TIOCM_CD | TIOCM_RI | TIOCM_DSR);
+      }
+      if (rc_in < 0 && rc_out < 0) {
+        /* Neither endpoint supports modem control lines (e.g. Plan 9 pipe/cons):
+           handle any emulated BREAK cycle and then park on condvar instead of
+           polling at 2 Hz forever. */
+        no_modem_lines = TRUE;
+      }
     }
     
     /* update the control outputs: */
-    if (modem_state & TIOCM_CTS) {
-      ctrl |= TME_SERIAL_CTRL_CTS;
-    }
-    if (modem_state & TIOCM_CD) {
-      ctrl |= TME_SERIAL_CTRL_DCD;
-    }
-    if (modem_state & TIOCM_RI) {
-      ctrl |= TME_SERIAL_CTRL_RI;
+    if (!no_modem_lines) {
+      if (modem_state & TIOCM_CTS) {
+        ctrl |= TME_SERIAL_CTRL_CTS;
+      }
+      if (modem_state & TIOCM_CD) {
+        ctrl |= TME_SERIAL_CTRL_DCD;
+      }
+      if (modem_state & TIOCM_RI) {
+        ctrl |= TME_SERIAL_CTRL_RI;
+      }
     }
 #endif
     if (serial->tme_posix_serial_ctrl_callout_break > 0) {
@@ -294,8 +311,14 @@ _tme_posix_serial_th_ctrl(struct tme_posix_serial *serial)
       _tme_posix_serial_callout(serial);
     }
     
-    /* check the controls again in .5 seconds: */
-    tme_thread_sleep_yield(TME_TIME_SET_USEC(500000), &serial->tme_posix_serial_mutex);
+    /* wait for emulated BREAK activity or check real modem controls again in .5s: */
+    if (no_modem_lines
+        && serial->tme_posix_serial_ctrl_callout_break == 0
+        && !(serial->tme_posix_serial_ctrl_callout & TME_SERIAL_CTRL_BREAK)) {
+      tme_cond_wait_yield(&serial->tme_posix_serial_cond_ctrl, &serial->tme_posix_serial_mutex);
+    } else {
+      tme_thread_sleep_yield(TME_TIME_SET_USEC(500000), &serial->tme_posix_serial_mutex);
+    }
   }
   /* NOTREACHED */
   tme_thread_exit(&serial->tme_posix_serial_mutex);
@@ -507,6 +530,7 @@ _tme_posix_serial_th_reader(struct tme_posix_serial *serial)
 	    _tme_posix_serial_callout(serial);
 	  }
 	  serial->tme_posix_serial_ctrl_callout_break = 2;
+	  tme_cond_notify(&serial->tme_posix_serial_cond_ctrl, TRUE);
 	}
 
 	/* otherwise, this byte was received with bad framing or
@@ -559,6 +583,7 @@ _tme_posix_serial_th_reader(struct tme_posix_serial *serial)
 	    _tme_posix_serial_callout(serial);
 	  }
 	  serial->tme_posix_serial_ctrl_callout_break = 2;
+	  tme_cond_notify(&serial->tme_posix_serial_cond_ctrl, TRUE);
 	  scanner_state = 0;
 	}
       }
@@ -1201,6 +1226,7 @@ NME_ELEMENT_SUB_NEW_DECL(host_posix,serial) {
   /* start the threads: */
   tme_mutex_init(&serial->tme_posix_serial_mutex);
   tme_cond_init(&serial->tme_posix_serial_cond_writer);
+  tme_cond_init(&serial->tme_posix_serial_cond_ctrl);
   tme_thread_create(&serial->tme_posix_serial_thread_writer, (tme_thread_t) _tme_posix_serial_th_writer, serial);
   tme_thread_create(&serial->tme_posix_serial_thread_reader, (tme_thread_t) _tme_posix_serial_th_reader, serial);
   tme_thread_create(&serial->tme_posix_serial_thread_ctrl, (tme_thread_t) _tme_posix_serial_th_ctrl, serial);

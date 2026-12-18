@@ -181,16 +181,37 @@ _tme_sun4_timer_update(struct tme_sun4_timer *timer, tme_time_t *now)
 
 #endif /* TME_SUN4_TIMER_TRACK_INT_RATE */
 
-  /* if this timer has not reached its next limit: */
-  if (__tme_predict_false(timer->tme_sun4_timer_limit_next > *now)) {
-
-    return timer->tme_sun4_timer_limit_next - *now;
+  /* if this timer has not reached its next limit (allow 2.5 ms coalesce slack): */
+  if (__tme_predict_false(timer->tme_sun4_timer_limit_next > *now + TME_TIME_SET_USEC(2500))) {
+    tme_time_t rem = timer->tme_sun4_timer_limit_next - *now;
+    if (tme_nme_is_deep_idle()
+        && timer->tme_sun4_timer_period <= TME_TIME_SET_MSEC(15)
+        && rem <= timer->tme_sun4_timer_period) {
+      /* Deep-idle batching: sleep 4 periods (~40 ms = 25 Hz host wakeups)
+         while keeping limit_next at the next 10 ms tick for exact zero-drift
+         catch-up when we wake. */
+      return rem + timer->tme_sun4_timer_period * 3;
+    }
+    return rem;
   }
 
-  /* set this timer's next limit time: */
-  do {
+  /* If the previous interrupt is still unacknowledged on the bus when the next
+     period arrives, return 0 so _tme_sun4_timer_th parks at 0 Hz on
+     tme_sun4_timer_cond until the guest reads or writes the LIMIT register: */
+  if ((timer->tme_sun4_timer_counter & TME_SUN4_32_TIMER_LIMIT)
+      && timer->tme_sun4_timer_int_asserted) {
+    return 0;
+  }
+
+  /* Advance this timer's next limit time by one period (or snap forward if
+     more than 0.5 s behind, e.g. after a host pause/suspend): */
+  if (*now > timer->tme_sun4_timer_limit_next + TME_TIME_SET_MSEC(500)) {
+    do {
+      timer->tme_sun4_timer_limit_next += timer->tme_sun4_timer_period;
+    } while (*now > timer->tme_sun4_timer_limit_next);
+  } else {
     timer->tme_sun4_timer_limit_next += timer->tme_sun4_timer_period;
-  } while (*now > timer->tme_sun4_timer_limit_next);
+  }
 
   /* mark this timer as having reached its limit: */
 #ifdef TME_SUN4_TIMER_TRACK_INT_RATE
@@ -202,8 +223,18 @@ _tme_sun4_timer_update(struct tme_sun4_timer *timer, tme_time_t *now)
   timer->tme_sun4_timer_counter = TME_SUN4_32_TIMER_LIMIT;
   timer->tme_sun4_timer_limit |= TME_SUN4_32_TIMER_LIMIT;
 
-  /* sleep for the normal period: */
-  return timer->tme_sun4_timer_period;
+  /* If additional catch-up ticks are due, sleep briefly on cond_timer;
+     the guest's LIMIT register read will notify us immediately upon ack: */
+  if (timer->tme_sun4_timer_limit_next <= *now + TME_TIME_SET_USEC(2500)) {
+    return timer->tme_sun4_timer_period / 2;
+  }
+
+  /* Caught up: in deep idle sleep 4 periods (~40 ms = 25 Hz), else 1 period: */
+  if (tme_nme_is_deep_idle()
+      && timer->tme_sun4_timer_period <= TME_TIME_SET_MSEC(15)) {
+    return (timer->tme_sun4_timer_limit_next - *now) + timer->tme_sun4_timer_period * 3;
+  }
+  return timer->tme_sun4_timer_limit_next - *now;
 }
 
 /* this resets a timer: */
@@ -260,10 +291,21 @@ _tme_sun4_timer_th(struct tme_sun4_timer *timer)
     /* call out any interrupts: */
     _tme_sun4_timer_callout(sun4);
 
-    /* sleep, but wake up if our timer configuration changes: */
-    tme_cond_sleep_yield(&timer->tme_sun4_timer_cond,
-			 &sun4->tme_sun4_mutex,
-			 sleep);
+    /* If this timer's LIMIT interrupt is still unacknowledged on the bus,
+       park at 0 Hz until the guest reads or writes the LIMIT register: */
+    if ((timer->tme_sun4_timer_counter & TME_SUN4_32_TIMER_LIMIT)
+        && timer->tme_sun4_timer_int_asserted
+        && sleep == 0) {
+      timer->tme_sun4_timer_waiting_ack = TRUE;
+      tme_cond_wait_yield(&timer->tme_sun4_timer_cond,
+                          &sun4->tme_sun4_mutex);
+      timer->tme_sun4_timer_waiting_ack = FALSE;
+    } else {
+      /* sleep, but wake up if our timer configuration changes: */
+      tme_cond_sleep_yield(&timer->tme_sun4_timer_cond,
+                           &sun4->tme_sun4_mutex,
+                           sleep);
+    }
   }
   /* NOTREACHED */
   tme_thread_exit(&sun4->tme_sun4_mutex);
@@ -322,8 +364,13 @@ _tme_sun4_timer_cycle_control(void *_sun4, struct tme_bus_cycle *cycle_init)
       last_reset = timer->tme_sun4_timer_limit_next
 	- timer->tme_sun4_timer_period;
 
-      /* get the number of microseconds since the last reset: */
-      usecs = TME_TIME_GET_USEC(now - last_reset);
+      /* get the number of microseconds since the last reset (free-running mod period): */
+      if (now <= last_reset || timer->tme_sun4_timer_period == 0) {
+        usecs = 0;
+      } else {
+        tme_time_t elapsed = (now - last_reset) % timer->tme_sun4_timer_period;
+        usecs = TME_TIME_GET_USEC(elapsed);
+      }
 
       /* to keep things simpler, we always use the sun4m 500ns tick: */
       counter_one = TME_SUN4_IS_SUN44C(sun4) ? 2 : 1;
@@ -415,6 +462,21 @@ _tme_sun4_timer_cycle_control(void *_sun4, struct tme_bus_cycle *cycle_init)
 
   /* make any callouts: */
   _tme_sun4_timer_callout(sun4);
+
+  /* If the guest just acknowledged a timer interrupt, wake the timer thread
+     if it was parked waiting for ack or if catch-up ticks are already due: */
+  if (cycle_init->tme_bus_cycle_type == TME_BUS_CYCLE_READ
+      && reg == TME_SUN4_32_TIMER_REG_LIMIT) {
+    tme_time_t ack_now = tme_thread_get_time();
+    if (timer->tme_sun4_timer_waiting_ack
+        && ack_now > timer->tme_sun4_timer_limit_next + TME_TIME_SET_MSEC(500)) {
+      timer->tme_sun4_timer_limit_next = ack_now + timer->tme_sun4_timer_period;
+    }
+    if (timer->tme_sun4_timer_waiting_ack
+        || timer->tme_sun4_timer_limit_next <= ack_now + TME_TIME_SET_USEC(2500)) {
+      tme_cond_notify(&timer->tme_sun4_timer_cond, FALSE);
+    }
+  }
     
   /* unlock the mutex: */
   tme_mutex_unlock(&sun4->tme_sun4_mutex);

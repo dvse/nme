@@ -146,6 +146,7 @@ tme_sparc_idle(struct tme_sparc *ic)
     (*ic->_tme_sparc_external_check)(ic, TME_SPARC_EXTERNAL_CHECK_MUTEX_LOCKED);
 
     /* await an external condition: */
+    tme_nme_note_cpu_idle();
     tme_cond_wait_yield(&ic->tme_sparc_external_cond, &ic->tme_sparc_external_mutex);
   }
 }
@@ -191,14 +192,7 @@ _tme_sparc_th(struct tme_sparc *ic)
 
     case TME_SPARC_MODE_EXECUTION:
 
-      /* if we may update the runlength with this instruction burst,
-	 note its start time: */
-      if (ic->tme_sparc_runlength_update_next == 0
-	  && (ic->_tme_sparc_instruction_burst_remaining
-	      == ic->_tme_sparc_instruction_burst)) {
-	ic->tme_sparc_runlength.tme_runlength_cycles_start = tme_misc_cycles();
-      }
-      
+      /* runlength update is disabled in sparc-execute.c; skip dead cycle counter syscalls */
       (*ic->_tme_sparc_execute)(ic);
       break;
       
@@ -799,11 +793,11 @@ tme_sparc_new(struct tme_sparc *ic, const char * const *args, const void *extra,
   element->tme_element_connections_new = _tme_sparc_connections_new;
   element->tme_element_command = _tme_sparc_command;
 
-  /* initialize the instruction burst runlength state: */
-  ic->_tme_sparc_instruction_burst = 800;
+  /* initialize the instruction burst runlength state (avoid dead 1s startup spin): */
+  ic->_tme_sparc_instruction_burst = 8192;
   ic->tme_sparc_runlength.tme_runlength_history_count = 64;
   tme_runlength_init(&ic->tme_sparc_runlength);
-  _tme_sparc_runlength(ic, 2);
+  ic->tme_sparc_runlength_update_period = 1000;
   ic->tme_sparc_runlength_update_next = ic->tme_sparc_runlength_update_period;
 
   /* set the idle instruction burst size: */

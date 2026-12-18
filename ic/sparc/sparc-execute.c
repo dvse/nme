@@ -366,12 +366,6 @@ _TME_SPARC_EXECUTE_NAME(struct tme_sparc *ic)
       
       /* yield: */
       tme_thread_yield();
-
-      /* if we may update the runlength with this instruction burst,
-	 note its start time: */
-      if (ic->tme_sparc_runlength_update_next == 0) {
-	ic->tme_sparc_runlength.tme_runlength_cycles_start = tme_misc_cycles();
-      }
     }
 
     /* we can't know that this instruction is a taken branch to .: */

@@ -427,50 +427,83 @@ _tme_plan9_draw_clear(struct tme_plan9_display *display)
 
 /* this makes a row of the window at 1.5x from rows r0 and r1 of the
    image (the same row, or two whose mean it is): of each three
-   pixels the first and last are the image's, the middle their mean: */
+   pixels the first and last are the image's, the middle their mean.
+   Unrolled 2->3 with zero integer divisions: */
 static void
 _tme_plan9_row_3_2(const tme_uint32_t *r0, const tme_uint32_t *r1, tme_uint32_t *to, unsigned int w)
 {
-  unsigned int x, i;
-  tme_uint32_t a, b;
+  unsigned int x = 0, i = 0;
 
-  for (x = 0; x < w; x++) {
-    i = (x / 3) * 2 + (x % 3 == 2);
-    a = r0[i];
-    b = r1[i];
-    if (x % 3 == 1) {
-      a = _TME_PLAN9_MEAN(a, r0[i + 1]);
-      b = _TME_PLAN9_MEAN(b, r1[i + 1]);
+  if (r0 == r1) {
+    for (; x + 3 <= w; x += 3, i += 2) {
+      tme_uint32_t p0 = r0[i];
+      tme_uint32_t p1 = r0[i + 1];
+      to[x] = p0;
+      to[x + 1] = _TME_PLAN9_MEAN(p0, p1);
+      to[x + 2] = p1;
     }
-    to[x] = _TME_PLAN9_MEAN(a, b);
+    if (x < w) {
+      tme_uint32_t p0 = r0[i];
+      to[x++] = p0;
+      if (x < w) to[x++] = _TME_PLAN9_MEAN(p0, r0[i + 1]);
+    }
+    return;
+  }
+
+  for (; x + 3 <= w; x += 3, i += 2) {
+    tme_uint32_t a0 = r0[i], a1 = r0[i + 1];
+    tme_uint32_t b0 = r1[i], b1 = r1[i + 1];
+    tme_uint32_t m0 = _TME_PLAN9_MEAN(a0, b0);
+    tme_uint32_t m1 = _TME_PLAN9_MEAN(a1, b1);
+    to[x] = m0;
+    to[x + 1] = _TME_PLAN9_MEAN(_TME_PLAN9_MEAN(a0, a1), _TME_PLAN9_MEAN(b0, b1));
+    to[x + 2] = m1;
+  }
+  if (x < w) {
+    tme_uint32_t a0 = r0[i], b0 = r1[i];
+    to[x++] = _TME_PLAN9_MEAN(a0, b0);
+    if (x < w) {
+      tme_uint32_t a1 = r0[i + 1], b1 = r1[i + 1];
+      to[x++] = _TME_PLAN9_MEAN(_TME_PLAN9_MEAN(a0, a1), _TME_PLAN9_MEAN(b0, b1));
+    }
   }
 }
 
-/* this sends rows [y0, y1) of the image as shown to the window.  at
-   2x and 1.5x the image is NME's 1x one, made larger here (NME's own
-   doubling of the bwtwo left rows untranslated, and NME has no 1.5x): */
+/* this sends rectangle [x0, x1) x [y0, y1) of the image as shown to the window.
+   at 2x and 1.5x the image is NME's 1x one, made larger here: */
 static void
-_tme_plan9_draw_rows(struct tme_plan9_display *display, struct tme_plan9_screen *screen, int y0, int y1)
+_tme_plan9_draw_rect(struct tme_plan9_display *display, struct tme_plan9_screen *screen,
+		     int sx0, int sx1, int y0, int y1, int do_flush)
 {
   unsigned int w, row_bytes, rows, chunk, need, n, x, zoom;
-  int y, h, ww, wh;
+  int y, h, ww, wh, dx0, dx1, max_dw;
   tme_uint8_t *p;
   const tme_uint32_t *from;
   tme_uint32_t *to;
 
-  /* zoom is in halves: */
+  /* zoom is in halves (2=1x, 3=1.5x, 4=2x): */
   zoom = (display->fb_scale == TME_FB_XLAT_SCALE_NONE
 	  && (display->scale_now == TME_FB_XLAT_SCALE_DOUBLE
 	      || display->scale_now == TME_PLAN9_FB_SCALE_3_2)) ? display->scale_now : 2;
   ww = display->win_maxx - display->win_minx;
   wh = display->win_maxy - display->win_miny;
-  w = (screen->image_width * zoom) / 2;
-  if ((int) w > ww - display->dst_x) w = ww - display->dst_x;
+  max_dw = (int) ((screen->image_width * zoom) / 2);
+  if (max_dw > ww - display->dst_x) max_dw = ww - display->dst_x;
+  if (sx0 < 0) sx0 = 0;
+  if (sx1 > (int) screen->image_width) sx1 = (int) screen->image_width;
+  /* Align source span to even pixel boundaries so 2x and 1.5x (2->3) match cleanly: */
+  sx0 &= ~1;
+  sx1 = (sx1 + 1) & ~1;
+  if (sx1 > (int) screen->image_width) sx1 = (int) screen->image_width;
+  dx0 = (sx0 * (int) zoom) / 2;
+  dx1 = (sx1 * (int) zoom) / 2;
+  if (dx1 > max_dw) dx1 = max_dw;
   if (y1 > (int) ((screen->image_height * zoom) / 2)) y1 = (screen->image_height * zoom) / 2;
   if (y1 > wh - display->dst_y) y1 = wh - display->dst_y;
-  if ((int) w <= 0 || y1 <= y0) {
+  if (dx1 <= dx0 || y1 <= y0) {
     return;
   }
+  w = (unsigned int) (dx1 - dx0);
   row_bytes = w * 4;
   rows = P9_DRAW_CHUNK / row_bytes;
   if (rows < 1) rows = 1;
@@ -487,35 +520,46 @@ _tme_plan9_draw_rows(struct tme_plan9_display *display, struct tme_plan9_screen 
     /* load the rows into image 2 where they will go, then draw them: */
     p[0] = 'y';
     _tme_plan9_put32(p + 1, 2);
-    _tme_plan9_put32(p + 5, display->dst_x);
+    _tme_plan9_put32(p + 5, display->dst_x + dx0);
     _tme_plan9_put32(p + 9, display->dst_y + y);
-    _tme_plan9_put32(p + 13, display->dst_x + w);
+    _tme_plan9_put32(p + 13, display->dst_x + dx1);
     _tme_plan9_put32(p + 17, display->dst_y + y + h);
     for (n = 0; n < chunk; n++) {
       if (zoom == 2) {
 	memcpy(p + 21 + n * row_bytes,
-	       screen->image + (unsigned long) (y + n) * screen->image_width * 4,
+	       screen->image + ((unsigned long) (y + n) * screen->image_width + (unsigned long) sx0) * 4,
 	       row_bytes);
 	continue;
       }
       to = (tme_uint32_t *) (p + 21 + n * row_bytes);
       if (zoom == 3) {
-	x = ((y + n) / 3) * 2 + ((y + n) % 3 == 2);
-	from = (const tme_uint32_t *) (screen->image + (unsigned long) x * screen->image_width * 4);
-	_tme_plan9_row_3_2(from, from + ((y + n) % 3 == 1 ? screen->image_width : 0), to, w);
+	unsigned int sy = (unsigned int) (y + n);
+	unsigned int sr = (sy / 3) * 2 + (sy % 3 == 2);
+	from = (const tme_uint32_t *) (screen->image + ((unsigned long) sr * screen->image_width + (unsigned long) sx0) * 4);
+	_tme_plan9_row_3_2(from, from + (sy % 3 == 1 ? screen->image_width : 0), to, w);
 	continue;
       }
-      from = (const tme_uint32_t *) (screen->image + (unsigned long) ((y + n) / 2) * screen->image_width * 4);
-      for (x = 0; x < w; x++) {
-	to[x] = from[x / 2];
+      /* 2x zoom: duplicate previous output row on odd rows when already built in chunk: */
+      if (n > 0 && (((y + n) & 1) != 0)) {
+	memcpy(to, p + 21 + (n - 1) * row_bytes, row_bytes);
+	continue;
+      }
+      from = (const tme_uint32_t *) (screen->image + ((unsigned long) ((y + n) >> 1) * screen->image_width + (unsigned long) sx0) * 4);
+      for (x = 0; x + 1 < w; x += 2) {
+	tme_uint32_t v = from[x >> 1];
+	to[x] = v;
+	to[x + 1] = v;
+      }
+      if (x < w) {
+	to[x] = from[x >> 1];
       }
     }
     p += 21 + chunk * row_bytes;
     p += _tme_plan9_draw_d(display, p, 2,
-			   display->dst_x, display->dst_y + y,
-			   display->dst_x + w, display->dst_y + y + h,
-			   display->dst_x, display->dst_y + y);
-    if (y + h >= y1) {
+			   display->dst_x + dx0, display->dst_y + y,
+			   display->dst_x + dx1, display->dst_y + y + h,
+			   display->dst_x + dx0, display->dst_y + y);
+    if (do_flush && y + h >= y1) {
       *p++ = 'v';
     }
     n = p - display->draw_buf;
@@ -525,6 +569,12 @@ _tme_plan9_draw_rows(struct tme_plan9_display *display, struct tme_plan9_screen 
     }
   }
   display->draws++;
+}
+
+static void
+_tme_plan9_draw_rows(struct tme_plan9_display *display, struct tme_plan9_screen *screen, int y0, int y1)
+{
+  _tme_plan9_draw_rect(display, screen, 0, (int) screen->image_width, y0, y1, TRUE);
 }
 
 /* this picks the frame buffer scale for the window: */
@@ -1051,8 +1101,8 @@ _tme_plan9_mouse_sync(struct tme_plan9_display *display)
   int want_x, want_y;
   unsigned int i;
 
-  ms = _tme_plan9_ms();
   if (display->mouse_sync_ms != 0) {
+    ms = _tme_plan9_ms();
     if (_tme_plan9_fb_corner(display, corner)
 	&& memcmp(corner, display->mouse_corner, sizeof(corner)) != 0) {
       memcpy(display->mouse_corner, corner, sizeof(corner));
@@ -1090,6 +1140,71 @@ _tme_plan9_mouse_sync(struct tme_plan9_display *display)
   }
 }
 
+/* how long the guest's colour map stays the same before its window
+   system is taken to have the screen, in milliseconds: */
+#define TME_PLAN9_WS_SETTLED_MS	(3000)
+
+/* this notes a colour map the guest has loaded: */
+static void
+_tme_plan9_map_seen(struct tme_plan9_display *display, const tme_uint32_t *map, unsigned int count)
+{
+  unsigned int i, j, n;
+
+  n = 0;
+  for (i = 0; i < count && n <= 64; i++) {
+    for (j = 0; j < i && map[j] != map[i]; j++);
+    if (j == i) n++;
+  }
+  /* SunOS's text console's map (two colours or fewer) is the one that
+     follows the PROM's (more); the frame buffer's first, all black,
+     is not it: */
+  if (n <= 2 && display->map_colours > 2) {
+    display->map_console_seen = TRUE;
+  }
+  display->map_colours = n;
+  display->map_changed_ms = _tme_plan9_ms();
+}
+
+/* whether the guest's window system has the screen, and so reads the
+   mouse.  until then nothing is passed on to the guest's mouse: what
+   was sent piled up in SunOS 4.1.4's mouse stream, nobody reading it,
+   and when the stream was full SunOS printed "Mouse buffer flushed
+   when overrun." on the console, again and again.  a print while
+   OpenWindows' console window was taking the console (consdev
+   redirected, consvp still null) faulted in printf, and printf again
+   from the fault, until the kernel's stack ran out: the processor
+   took a trap with traps disabled, the guest restarted and nmesh
+   often crashed.  moving the pointer over the window while the guest
+   booted did it, and our moves into the top left corner more so.
+   the window system's having the screen is seen in the colour map:
+   after the PROM's (nine colours on the SPARCstation 2) and SunOS's
+   text console's (two), OpenWindows loads its own, and the mouse is
+   passed on once they have stayed the same for 3 s.  a frame buffer
+   without a colour map (the bwtwo) passes it on from the start: */
+static int
+_tme_plan9_guest_ws(struct tme_plan9_display *display, unsigned long ms)
+{
+  struct tme_plan9_screen *screen;
+  const struct tme_fb_connection *conn_fb_other;
+
+  if (display->guest_ws) {
+    return (TRUE);
+  }
+  screen = (struct tme_plan9_screen *) display->display.tme_display_screens;
+  if (screen == NULL || screen->screen.tme_screen_fb == NULL
+      || (conn_fb_other = (const struct tme_fb_connection *)
+	  screen->screen.tme_screen_fb->tme_fb_connection.tme_connection_other) == NULL) {
+    return (FALSE);
+  }
+  if (conn_fb_other->tme_fb_connection_depth == 1
+      || (display->map_console_seen
+	  && display->map_colours > 2
+	  && ms - display->map_changed_ms >= TME_PLAN9_WS_SETTLED_MS)) {
+    display->guest_ws = TRUE;
+  }
+  return (display->guest_ws);
+}
+
 static void
 _tme_plan9_mouse(struct tme_plan9_display *display, int x, int y, int buttons)
 {
@@ -1104,6 +1219,14 @@ _tme_plan9_mouse(struct tme_plan9_display *display, int x, int y, int buttons)
     gy = TME_MAX(0, TME_MIN(gy, fh - 1));
   }
   ms = _tme_plan9_ms();
+
+  /* nothing is passed on before the guest's window system reads the
+     mouse (see _tme_plan9_guest_ws); the first move after that is a
+     first message, and sends the pointer into the corner: */
+  if (!_tme_plan9_guest_ws(display, ms)) {
+    display->mouse_buttons = buttons & 7;
+    return;
+  }
   changed = buttons ^ display->mouse_buttons;
   if (fw > 0 && buttons == 0 && display->mouse_buttons == 0
       && display->mouse_sync_ms == 0
@@ -1283,11 +1406,17 @@ _tme_plan9_display_update(struct tme_display *_display)
 	       || _tme_plan9_window_moved(display))) {
     _tme_plan9_window_changed(display);
   }
-  _tme_plan9_input(display);
+  if (_tme_plan9_input(display)) {
+    tme_nme_note_activity();
+  }
   _tme_plan9_chars(display);
   _tme_plan9_mouse_sync(display);
   if (display->fs != NULL) {
-    _tme_plan9_fs_poll(display->fs);
+    if (!tme_nme_is_deep_idle() || (display->frames & 1) == 0) {
+      if (_tme_plan9_fs_poll(display->fs)) {
+        tme_nme_note_activity();
+      }
+    }
 
     /* while the machine is paused, nothing but this runs: */
     while (display->paused) {
@@ -1435,6 +1564,7 @@ _tme_plan9_screen_redraw(struct tme_screen *_screen, int x, int y, int w, int h)
     screen->map = tme_new(tme_uint32_t, screen->map_count);
     memcpy(screen->map, conn_fb->tme_fb_connection_map_pixel, screen->map_count * sizeof(tme_uint32_t));
     screen->redraw_all = TRUE;
+    _tme_plan9_map_seen(display, screen->map, screen->map_count);
   }
 
   src = conn_fb_other->tme_fb_connection_buffer;
@@ -1453,19 +1583,65 @@ _tme_plan9_screen_redraw(struct tme_screen *_screen, int x, int y, int w, int h)
   }
   row_bytes = screen->shadow_size / rows;
   run = -1;
-  for (row = 0; row <= rows; row++) {
-    if (row < rows
-	&& (screen->redraw_all
-	    || memcmp(src + row * row_bytes, screen->shadow + row * row_bytes, row_bytes))) {
-      if (run < 0) run = row;
-      continue;
+  {
+    unsigned long bx0 = row_bytes, bx1 = 0;
+    int did_draw = FALSE;
+    unsigned int bpp = conn_fb_other->tme_fb_connection_bits_per_pixel;
+    unsigned int fw = conn_fb_other->tme_fb_connection_width;
+    for (row = 0; row <= rows; row++) {
+      int dirty = FALSE;
+      if (row < rows) {
+	if (screen->redraw_all) {
+	  dirty = TRUE;
+	  bx0 = 0;
+	  bx1 = row_bytes;
+	} else {
+	  const tme_uint8_t *sr = src + row * row_bytes;
+	  const tme_uint8_t *sh = screen->shadow + row * row_bytes;
+	  if (memcmp(sr, sh, row_bytes) != 0) {
+	    unsigned long lo = 0, hi = row_bytes;
+	    dirty = TRUE;
+	    if (bpp == 1 || bpp == 8) {
+	      while (lo < row_bytes && sr[lo] == sh[lo]) lo++;
+	      while (hi > lo && sr[hi - 1] == sh[hi - 1]) hi--;
+	      if (lo < bx0) bx0 = lo;
+	      if (hi > bx1) bx1 = hi;
+	    } else {
+	      bx0 = 0;
+	      bx1 = row_bytes;
+	    }
+	  }
+	}
+      }
+      if (dirty) {
+	if (run < 0) run = row;
+	continue;
+      }
+      if (run >= 0) {
+	int sx0 = 0, sx1 = (int) screen->image_width;
+	memcpy(screen->shadow + run * row_bytes, src + run * row_bytes, (row - run) * row_bytes);
+	if (bx0 < bx1 && (bpp == 1 || bpp == 8)) {
+	  unsigned int px0 = (bpp == 1) ? (unsigned int)(bx0 * 8) : (unsigned int)bx0;
+	  unsigned int px1 = (bpp == 1) ? (unsigned int)(bx1 * 8) : (unsigned int)bx1;
+	  if (px1 > fw) px1 = fw;
+	  sx0 = (int)(((unsigned long)px0 * display->fb_scale) / TME_FB_XLAT_SCALE_NONE);
+	  sx1 = (int)(((unsigned long)px1 * display->fb_scale + TME_FB_XLAT_SCALE_NONE - 1) / TME_FB_XLAT_SCALE_NONE);
+	}
+	_tme_plan9_draw_rect(display, screen, sx0, sx1,
+			     (run * scale) / TME_FB_XLAT_SCALE_NONE,
+			     (row * scale + TME_FB_XLAT_SCALE_NONE - 1) / TME_FB_XLAT_SCALE_NONE,
+			     FALSE);
+	did_draw = TRUE;
+	run = -1;
+	bx0 = row_bytes;
+	bx1 = 0;
+      }
     }
-    if (run >= 0) {
-      memcpy(screen->shadow + run * row_bytes, src + run * row_bytes, (row - run) * row_bytes);
-      _tme_plan9_draw_rows(display, screen,
-			   (run * scale) / TME_FB_XLAT_SCALE_NONE,
-			   (row * scale + TME_FB_XLAT_SCALE_NONE - 1) / TME_FB_XLAT_SCALE_NONE);
-      run = -1;
+    if (did_draw && display->attached) {
+      tme_uint8_t flush_cmd = 'v';
+      if (p9_write(display->draw_data, &flush_cmd, 1) != 1) {
+	_tme_plan9_draw_close(display);
+      }
     }
   }
   screen->redraw_all = FALSE;
@@ -1531,15 +1707,28 @@ _tme_plan9_screen_png(struct tme_plan9_display *display, tme_uint8_t **_png, uns
   row = w + 1;
   raw_size = (unsigned long) row * h;
   raw = tme_new(tme_uint8_t, raw_size);
-  for (y = 0; y < h; y++) {
-    raw[y * row] = 0;
-    for (x = 0; x < w; x++) {
-      unsigned long ix = ((unsigned long) x * step) / TME_FB_XLAT_SCALE_NONE;
+  if (step == TME_FB_XLAT_SCALE_NONE && screen->image_width >= w && screen->image_height >= h) {
+    for (y = 0; y < h; y++) {
+      tme_uint8_t *dst_row = raw + (unsigned long) y * row;
+      const tme_uint8_t *src_row = screen->image + (unsigned long) y * screen->image_width * 4;
+      dst_row[0] = 0;
+      for (x = 0; x < w; x++) {
+        dst_row[1 + x] = (src_row[0] + 2 * src_row[1] + src_row[2]) >> 2;
+        src_row += 4;
+      }
+    }
+  } else {
+    for (y = 0; y < h; y++) {
       unsigned long iy = ((unsigned long) y * step) / TME_FB_XLAT_SCALE_NONE;
-      if (ix >= screen->image_width) ix = screen->image_width - 1;
+      tme_uint8_t *dst_row = raw + (unsigned long) y * row;
       if (iy >= screen->image_height) iy = screen->image_height - 1;
-      pix = screen->image + (iy * screen->image_width + ix) * 4;
-      raw[y * row + 1 + x] = (pix[0] + 2 * pix[1] + pix[2]) / 4;
+      dst_row[0] = 0;
+      for (x = 0; x < w; x++) {
+        unsigned long ix = ((unsigned long) x * step) / TME_FB_XLAT_SCALE_NONE;
+        if (ix >= screen->image_width) ix = screen->image_width - 1;
+        pix = screen->image + (iy * screen->image_width + ix) * 4;
+        dst_row[1 + x] = (pix[0] + 2 * pix[1] + pix[2]) >> 2;
+      }
     }
   }
 
@@ -1555,10 +1744,18 @@ _tme_plan9_screen_png(struct tme_plan9_display *display, tme_uint8_t **_png, uns
     memcpy(p, raw + done, i);
     p += i;
   }
+  /* Deferred-modulo Adler32 (NMAX=5552) eliminates 99.98% of divisions: */
   a = 1; b = 0;
-  for (i = 0; i < raw_size; i++) {
-    a = (a + raw[i]) % 65521;
-    b = (b + a) % 65521;
+  for (done = 0; done < raw_size; ) {
+    unsigned long chunk_n = TME_MIN(raw_size - done, 5552UL);
+    const tme_uint8_t *rp = raw + done;
+    done += chunk_n;
+    while (chunk_n--) {
+      a += *rp++;
+      b += a;
+    }
+    a %= 65521;
+    b %= 65521;
   }
   *p++ = b >> 8; *p++ = b; *p++ = a >> 8; *p++ = a;
   z_size = p - z;

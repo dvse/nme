@@ -1461,15 +1461,23 @@ _tme_am7990_poll_th(struct tme_am7990 *am7990)
   /* loop forever: */
   for (;;) {
 
+    /* When no Ethernet link is attached or the transmitter is disabled, do not
+       wake the fiber scheduler 62.5 times/sec.  Guest TX kicks via CSR0_TDMD
+       already run _tme_am7990_callout synchronously in _tme_am7990_bus_cycle. */
+    if (am7990->tme_am7990_eth_connection == NULL
+        || !(am7990->tme_am7990_csr0 & TME_AM7990_CSR0_TXON)) {
+      tme_thread_sleep_yield(TME_TIME_SET_USEC(500000), &am7990->tme_am7990_mutex);
+      continue;
+    }
+
     /* call out a transmit scan: */
     am7990->tme_am7990_callout_flags |= TME_AM7990_CALLOUT_TRANSMIT_SCAN;
 
     /* make any callouts: */
     _tme_am7990_callout(am7990);
 
-    /* "[T]he C-LANCE will automatically poll the transmit ring in the
-       memory once it has started ..  every 1.6ms" */
-    tme_thread_sleep_yield(TME_TIME_SET_USEC(16000), &am7990->tme_am7990_mutex);
+    /* Periodic fallback TX ring poll (TDMD handles immediate guest TX): */
+    tme_thread_sleep_yield(TME_TIME_SET_USEC(100000), &am7990->tme_am7990_mutex);
     
   }
   /* NOTREACHED */

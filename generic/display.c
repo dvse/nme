@@ -296,12 +296,13 @@ _tme_display_callout(struct tme_display *display,
 
 /* this is the display main loop iteration function: */
 static int
-tme_display_update(void *disp) {
+_tme_display_update_ex(void *disp, int *had_activity, int scan_fb)
+{
   struct tme_display *display;
   struct tme_screen *screen;
-  struct tme_fb_connection *conn_fb;
   int width, height;
   int rc;
+  int active = 0;
   
   display = (struct tme_display *)disp;
 
@@ -314,15 +315,19 @@ tme_display_update(void *disp) {
   
   tme_mutex_lock(&display->tme_display_mutex);
 
+  if (display->tme_display_callout_flags != 0)
+    active = 1;
   _tme_display_callout(display, 0);
 
   if (display->tme_display_callout_flags
       & TME_DISPLAY_CALLOUT_INIT) {
     tme_mutex_unlock(&display->tme_display_mutex);
+    if (had_activity) *had_activity = 1;
     return TME_OK;
   }
   
   /* loop over all screens: */
+  if (scan_fb || active) {
   for (screen = display->tme_display_screens;
        screen != NULL;
        screen = screen->tme_screen_next) {
@@ -331,16 +336,19 @@ tme_display_update(void *disp) {
     height = screen->tme_screen_fb->tme_fb_connection_height;
     switch(screen->tme_screen_update) {
     case TME_SCREEN_UPDATE_INIT:
+      active = 1;
       if(display->tme_screen_init) 
 	display->tme_screen_init(screen);
       _tme_screen_configure(screen);
       if(screen->tme_screen_update != TME_SCREEN_UPDATE_RESIZE)
 	break;
     case TME_SCREEN_UPDATE_RESIZE:
+      active = 1;
       if(display->tme_screen_resize)
 	display->tme_screen_resize(screen);
       break;
     case TME_SCREEN_UPDATE_REDRAW:
+      active = 1;
       if(display->tme_screen_redraw)
 	display->tme_screen_redraw(screen, 0, 0, width, height);
       break;
@@ -351,22 +359,48 @@ tme_display_update(void *disp) {
     }
     screen->tme_screen_update = TME_SCREEN_UPDATE_NONE;  
   }
+  }
 
   tme_mutex_unlock(&display->tme_display_mutex);
 
+  if (had_activity) *had_activity = active;
   return rc;
+}
+
+static int
+tme_display_update(void *disp)
+{
+  return _tme_display_update_ex(disp, NULL, 1);
 }
 
 /* the display main thread: */
 _tme_thret
 tme_display_th_update(void *disp)
 {
-  struct tme_display *display = (struct tme_display *)disp;
+  /* Static because NME's setjmp/longjmp fibers re-enter the function from the
+     top on every wakeup (local stack variables do not persist across yields). */
+  static unsigned int idle_frames = 0;
+  static unsigned int idle_ticks = 0;
+  int active = 0;
   
   tme_thread_enter(NULL);
 
-  while(tme_display_update(disp))
-    tme_thread_sleep_yield(TME_TIME_SET_USEC(16667), NULL);
+  while(_tme_display_update_ex(disp, &active, (idle_frames < 60) || ((idle_ticks & 3) == 0))) {
+    unsigned long usec;
+    if (active || !tme_nme_is_deep_idle()) {
+      if (active)
+        tme_nme_note_activity();
+      idle_frames = active ? 0 : (idle_frames < 120 ? idle_frames + 1 : 120);
+      idle_ticks = 0;
+      usec = (idle_frames >= 60) ? 33333 : 16667;
+    } else {
+      if (idle_frames < 120)
+        idle_frames++;
+      idle_ticks++;
+      usec = 40000;
+    }
+    tme_thread_sleep_yield(TME_TIME_SET_USEC(usec), NULL);
+  }
   
   /* NOTREACHED */
   tme_thread_exit(NULL);

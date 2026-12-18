@@ -105,8 +105,10 @@ AC_SUBST(LIB_DIR)
 AC_SUBST(PKG_LIB_DIR)
 AC_SUBST(ROOT_DIR)
 
-CPPFLAGS="${CPPFLAGS-} -I${ac_default_prefix}/include" # -DLT_DEBUG_LOADERS"
-LDFLAGS="${LDFLAGS-} -L${ac_default_prefix}/lib"
+if test "$cross_compiling" = no; then
+  CPPFLAGS="${CPPFLAGS-} -I${ac_default_prefix}/include" # -DLT_DEBUG_LOADERS"
+  LDFLAGS="${LDFLAGS-} -L${ac_default_prefix}/lib"
+fi
 
 dnl Configure for libtool.
 LT_PREREQ([2.4])

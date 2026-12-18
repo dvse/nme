@@ -40,6 +40,9 @@ _TME_RCSID("$Id: threads-fiber.c,v 1.18 2010/06/05 19:10:28 fredette Exp $");
 #include <tme/threads.h>
 #include <tme/events.h>
 #include <stdlib.h>
+#ifdef __plan9__
+#include <p9_syscalls.h>
+#endif
 #if defined(__EMSCRIPTEN__) && !defined(__plan9__)
 #include <emscripten/fiber.h>
 #endif
@@ -204,6 +207,10 @@ static tme_time_t _tme_fiber_now;
 /* if nonzero, the last dispatched thread ran for only a short time: */
 int tme_fiber_thread_short;
 
+/* idle activity tracking (host I/O, screen redraw, disk read bursts, sustained CPU runs) */
+static tme_time_t _tme_nme_last_activity;
+static tme_time_t _tme_nme_last_cpu_idle;
+
 /* this returns a reasonably current time: */
 tme_time_t
 tme_fiber_get_time()
@@ -326,21 +333,28 @@ _tme_fiber_threads_dispatching_timeout(void)
   /* get the current time: */
   now = tme_fiber_get_time();
 
-  /* loop over the timeout list: */
-  for (thread_timeout = tme_fiber_threads_timeout;
-       thread_timeout != NULL;
-       thread_timeout = thread_timeout->timeout_next) {
+  /* Coalesce timers due within 2 ms of now (or up to 12 ms for slower
+     periodic fibers >= 30 ms like display/LANCE) onto this wakeup so
+     out-of-phase periodic fibers share a single host sleep/select. */
+  {
+    for (thread_timeout = tme_fiber_threads_timeout;
+         thread_timeout != NULL;
+         thread_timeout = thread_timeout->timeout_next) {
+      tme_time_t slack = (thread_timeout->tme_fiber_thread_sleep >= TME_TIME_SET_USEC(30000))
+        ? TME_TIME_SET_USEC(12000)
+        : TME_TIME_SET_USEC(2000);
 
-    /* if this timeout has not expired: */
-    if (thread_timeout->tme_fiber_thread_timeout <= now)
-      /* move this thread to the dispatching list: */
-      _tme_fiber_change_state(thread_timeout, TME_FIBER_THREAD_STATE_DISPATCHING);
-    else if(tme_fiber_thread_blocked.tme_fiber_thread_timeout <= now ||
-	    thread_timeout->tme_fiber_thread_timeout <
-	    tme_fiber_thread_blocked.tme_fiber_thread_timeout)
-      /* set the minimum timeout to wait: */
-      tme_fiber_thread_blocked.tme_fiber_thread_timeout =
-	thread_timeout->tme_fiber_thread_timeout;
+      /* if this timeout has expired (or is within the coalesce window): */
+      if (thread_timeout->tme_fiber_thread_timeout <= now + slack)
+        /* move this thread to the dispatching list: */
+        _tme_fiber_change_state(thread_timeout, TME_FIBER_THREAD_STATE_DISPATCHING);
+      else if(tme_fiber_thread_blocked.tme_fiber_thread_timeout <= now ||
+              thread_timeout->tme_fiber_thread_timeout <
+              tme_fiber_thread_blocked.tme_fiber_thread_timeout)
+        /* set the minimum timeout to wait: */
+        tme_fiber_thread_blocked.tme_fiber_thread_timeout =
+          thread_timeout->tme_fiber_thread_timeout;
+    }
   }
 }
 
@@ -373,8 +387,15 @@ tme_fiber_dispatch(volatile int passes)
 
   /* dispatch the given number of passes over the dispatching threads: */
   for (_passes = passes; _passes-- > 0; ) {
-    for (tme_fiber_thread_active = tme_fiber_threads_dispatching;
-	 (thread = tme_fiber_thread_active) != NULL; ) {
+    tme_fiber_thread_active = tme_fiber_threads_dispatching;
+    if (!(thread_mode & NME_THREADS_COOP)) {
+      /* Hoist setjmp out of the per-fiber loop so only one setjmp (and on
+         wasm32 one Asyncify frame save) runs per dispatch pass instead of
+         per fiber.  tme_fiber_yield() advances tme_fiber_thread_active
+         before longjmp(). */
+      (void) setjmp(tme_fiber_dispatcher_jmp);
+    }
+    while ((thread = tme_fiber_thread_active) != NULL) {
 
       /* if this thread is on the timeout list: */
       _thread_timeout_prev = thread->timeout_prev;
@@ -397,20 +418,16 @@ tme_fiber_dispatch(volatile int passes)
       /* set the dispatch number on this thread: */
       thread->tme_fiber_thread_dispatch_number = _tme_fiber_thread_dispatch_number;
       
-      /* when this active thread yields, we'll return here, where we
-	 will continue the inner dispatching loop: */
+      /* when this active thread yields, we'll return to the hoisted setjmp
+	 above (or fiber_switch back here) and continue with the next fiber: */
       if(thread_mode&NME_THREADS_COOP) {
 	tme_fiber_switch(&tme_fiber_thread_blocked, thread);
       } else {
-	rc_one = setjmp(tme_fiber_dispatcher_jmp);
-	if (rc_one) {
-	  continue;
-	}
-
-	/* run this thread.  if it happens to return, just call
-	   tme_fiber_exit(): */
+	/* run this thread: */
 	(*thread->tme_fiber_thread_func)(thread->tme_fiber_thread_func_private);
-	//      tme_fiber_exit();
+	if (tme_fiber_thread_active == thread) {
+	  tme_fiber_thread_active = thread->state_next;
+	}
       }
     }
   }
@@ -440,6 +457,39 @@ tme_fiber_dispatch(volatile int passes)
 
 /* the polls skipped by the main loop, see below: */
 static unsigned int _tme_fiber_polls_skipped;
+
+/* idle activity tracking (host I/O, screen redraw, disk I/O, sustained CPU runs) */
+void
+tme_nme_note_activity(void)
+{
+  _tme_nme_last_activity = tme_fiber_get_time();
+}
+
+void
+tme_nme_note_cpu_idle(void)
+{
+  _tme_nme_last_cpu_idle = _tme_fiber_now;
+}
+
+int
+tme_nme_is_deep_idle(void)
+{
+  tme_time_t tnow;
+  if (_tme_nme_last_cpu_idle == 0)
+    return 0;
+  tnow = tme_fiber_get_time();
+  if (_tme_nme_last_activity == 0) {
+    _tme_nme_last_activity = tnow;
+    return 0;
+  }
+  if (tnow > _tme_nme_last_cpu_idle
+      && (tnow - _tme_nme_last_cpu_idle) >= TME_TIME_SET_USEC(300000)) {
+    _tme_nme_last_activity = tnow;
+    return 0;
+  }
+  return (tnow > _tme_nme_last_activity)
+      && ((tnow - _tme_nme_last_activity) >= TME_TIME_SET_SEC(2));
+}
 
 /* this is the main loop iteration function: */
 void
@@ -512,6 +562,55 @@ tme_fiber_main_iter(void *unused)
      each file descriptor and more, some 65,000 a second while a guest
      computed.  such a poll is made only every 16th time; a wait that
      may block is always made: */
+#ifdef __plan9__
+  {
+    int did_wait = 0;
+    if (tme_fiber_threads_runnable != NULL
+        && (++_tme_fiber_polls_skipped % 16) != 0) {
+      rc = 0;
+      if ((_tme_fiber_polls_skipped & 7) == 0)
+        did_wait = 1;
+    }
+    else if (timeout.tv_sec == 0 && timeout.tv_usec <= 60000) {
+      /* On Plan 9, blocking poll() spawns RFMEM copyprocs + a timer proc and
+         does two rendezvous() round-trips on every 10 ms guest timer tick
+         (~400 cs/s, ~800 sys/s).  For short waits (<= 50 ms), probe fds
+         non-blockingly at 50 Hz active / 20 Hz deep-idle (or immediately
+         while ready) and sleep directly via p9_sleep() (1 syscall, 0 helper procs). */
+      static tme_time_t _tme_plan9_last_fd_poll;
+      static int _tme_plan9_fd_hot;
+      tme_time_t tnow = tme_fiber_get_time();
+      tme_time_t poll_gap = tme_nme_is_deep_idle()
+        ? TME_TIME_SET_USEC(120000)
+        : TME_TIME_SET_USEC(20000);
+      int32_t ms = (int32_t)((timeout.tv_usec + 999) / 1000);
+      rc = 0;
+      if (tme_fiber_main_events->max_event >= 0
+          && (_tme_plan9_fd_hot
+              || tnow - _tme_plan9_last_fd_poll >= poll_gap)) {
+        struct timeval zero_tv = { 0, 0 };
+        _tme_plan9_last_fd_poll = tnow;
+        rc = event_wait(tme_fiber_main_events->es, &zero_tv, esr, SIZE(esr));
+        _tme_plan9_fd_hot = (rc > 0);
+        did_wait = 1;
+      }
+      if (rc <= 0 && ms > 0) {
+        p9_sleep(ms);
+        did_wait = 1;
+      }
+    }
+    else {
+      rc = (tme_fiber_main_events->max_event >= 0) ?
+        (event_wait(tme_fiber_main_events->es, &timeout, esr, SIZE(esr))) :
+        (tme_fiber_main_events->max_event);
+      did_wait = 1;
+    }
+    /* Refresh cached clock only when we actually polled/slept (or periodically): */
+    if (did_wait) {
+      tme_thread_long();
+    }
+  }
+#else
   if (tme_fiber_threads_runnable != NULL
       && (++_tme_fiber_polls_skipped % 16) != 0) {
     rc = 0;
@@ -523,6 +622,7 @@ tme_fiber_main_iter(void *unused)
   
   /* we were in select() for an unknown amount of time: */
   tme_thread_long();
+#endif
 
   /* move all runnable threads to the dispatching list: */
   _tme_fiber_threads_dispatching_runnable();
@@ -532,6 +632,7 @@ tme_fiber_main_iter(void *unused)
 
   /* if some fds are ready, dispatch them: */
   if (rc > 0) {	
+    tme_nme_note_activity();
     for (fd = 0; fd < rc; ++fd) {
       const struct event_set_return *e = &esr[fd];
       

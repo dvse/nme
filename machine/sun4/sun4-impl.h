@@ -259,6 +259,9 @@ struct tme_sun4_timer {
   /* this is nonzero if the interrupt for this timer is asserted: */
   unsigned int tme_sun4_timer_int_asserted;
 
+  /* nonzero while the timer thread is parked waiting for guest LIMIT ack: */
+  unsigned int tme_sun4_timer_waiting_ack;
+
   /* these are used to track the interrupt rate for this timer: */
   tme_uint32_t tme_sun4_timer_track_ints;
   tme_time_t tme_sun4_timer_track_sample;

@@ -432,11 +432,26 @@ _tme_isil7170_th_timer(struct tme_isil7170 *isil7170)
     isil7170->tme_isil7170_timer_due = due;
     isil7170->tme_isil7170_timer_period = sleep_usec;
 
-    /* sleep: */
-    tme_thread_sleep_yield((due > now_due + TME_TIME_SET_USEC(sleep_usec / 2)
-			    ? due - now_due
-			    : TME_TIME_SET_USEC(sleep_usec / 2)),
-			   &isil7170->tme_isil7170_mutex);
+    /* sleep: in deep idle, batch 4 ticks (~40 ms = 25 Hz host wakeups) while
+       keeping timer_due at the next 10 ms tick and catching up back-to-back
+       via cond_timer notify on REG_INT ack (zero wall-clock drift): */
+    if (due <= now_due && tme_nme_is_deep_idle()) {
+      tme_cond_sleep_yield(&isil7170->tme_isil7170_cond_timer,
+                           &isil7170->tme_isil7170_mutex,
+                           TME_TIME_SET_USEC(sleep_usec / 2));
+    } else {
+      tme_time_t sleep_time = (due > now_due + TME_TIME_SET_USEC(sleep_usec / 2)
+                               ? due - now_due
+                               : TME_TIME_SET_USEC(sleep_usec / 2));
+      if (due > now_due
+          && tme_nme_is_deep_idle()
+          && sleep_usec <= 15000) {
+        sleep_time = (due - now_due) + TME_TIME_SET_USEC(sleep_usec * 3);
+      }
+      tme_cond_sleep_yield(&isil7170->tme_isil7170_cond_timer,
+                           &isil7170->tme_isil7170_mutex,
+                           sleep_time);
+    }
     
   }
   /* NOTREACHED */
@@ -633,6 +648,14 @@ _tme_isil7170_bus_cycle(void *_isil7170, struct tme_bus_cycle *cycle_init)
 
       /* callout to update our interrupt signal: */
       _tme_isil7170_callout(isil7170);
+
+      /* If another catch-up or held tick is already due, wake the timer
+         thread immediately so batched deep-idle ticks finish back-to-back: */
+      if (isil7170->tme_isil7170_timer_held
+          || (isil7170->tme_isil7170_timer_period != 0
+              && isil7170->tme_isil7170_timer_due <= tme_thread_get_time())) {
+        tme_cond_notify(&isil7170->tme_isil7170_cond_timer, FALSE);
+      }
 
       break;
 

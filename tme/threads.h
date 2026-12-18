@@ -65,6 +65,17 @@ extern int thread_mode;
 
 #include "threads-fiber.h"
 
+#ifdef __plan9__
+#undef TME_THREADS_PREEMPTIVE
+#ifndef TME_NO_AUDIT_ATOMICS
+#define TME_NO_AUDIT_ATOMICS 1
+#endif
+#ifndef TME_NO_DEBUG_LOCKS
+#define TME_NO_DEBUG_LOCKS 1
+#endif
+#define tme_thread_cooperative() (1)
+#endif
+
 static _tme_inline tme_time_t tme_thread_def_time _TME_P((void)) {
 #ifdef WIN32
   #define TME_DEF_FRAC_PER_SEC 10000000
@@ -139,10 +150,17 @@ typedef struct tme_rwlock {
 
 extern tme_rwlock_t tme_rwlock_suspere;
 
+#ifdef __plan9__
+#define tme_thread_op(func,arg) (tme_fiber_##func(&(arg)->fiber))
+#define tme_thread_opt(func,arg) (tme_fiber_##func((arg).fiber))
+#define tme_thread_op2(func,arg,arg2) (tme_fiber_##func(&(arg)->fiber,&(arg2)->fiber))
+#define tme_thread_opt3(func,arg,arg2,arg3) (tme_fiber_##func(&(arg)->fiber,&(arg2)->fiber,(arg3).fiber))
+#else
 #define tme_thread_op(func,arg) ((thread_mode & NME_THREADS_ENABLE) ? (tme_thread_##func(&(arg)->thread)) : (tme_fiber_##func(&(arg)->fiber)))
 #define tme_thread_opt(func,arg) ((thread_mode & NME_THREADS_ENABLE) ? (tme_thread_##func((arg).thread)) : (tme_fiber_##func((arg).fiber)))
 #define tme_thread_op2(func,arg,arg2) ((thread_mode & NME_THREADS_ENABLE) ? (tme_thread_##func(&(arg)->thread,&(arg2)->thread)) : (tme_fiber_##func(&(arg)->fiber,&(arg2)->fiber)))
 #define tme_thread_opt3(func,arg,arg2,arg3) ((thread_mode & NME_THREADS_ENABLE) ? (tme_thread_##func(&(arg)->thread,&(arg2)->thread,(arg3).thread)) : (tme_fiber_##func(&(arg)->fiber,&(arg2)->fiber,(arg3).fiber)))
+#endif
 
 static _tme_inline void tme_rwlock_init _TME_P((tme_rwlock_t *l)) {
   (l)->writer = 0;
@@ -257,7 +275,11 @@ int tme_thread_sleep_yield _TME_P((tme_time_t time, tme_mutex_t *mutex));
 void tme_threads_init(int mode);
 
 /* time: */
+#ifdef __plan9__
+#define tme_thread_get_time() (tme_fiber_get_time())
+#else
 #define tme_thread_get_time() ((thread_mode & NME_THREADS_ENABLE) ? (tme_thread_time()) : (tme_fiber_get_time()))
+#endif
 
 #if defined(_TME_HAVE_GMTIME_R) || defined(_TME_HAVE_GMTIME_S) || defined(_TME_HAVE_GMTIME)
 typedef struct tm tme_date_t;
@@ -426,4 +448,9 @@ static _tme_inline void tme_threads_main_iter _TME_P((void *usec)) {
 }
 
 #define _tme_threads_main_iter(fn) if(fn) fn()
+
+/* Idle activity tracking for adaptive guest timer throttling when completely idle: */
+void tme_nme_note_activity _TME_P((void));
+void tme_nme_note_cpu_idle _TME_P((void));
+int tme_nme_is_deep_idle _TME_P((void));
 #endif /* !_TME_THREADS_H */

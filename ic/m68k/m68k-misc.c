@@ -265,6 +265,7 @@ tme_m68k_idle(struct tme_m68k *ic)
     tme_m68k_external_check(ic, 0);
 
     /* await an external condition: */
+    tme_nme_note_cpu_idle();
     tme_cond_wait_yield(&ic->tme_m68k_external_cond, &ic->tme_m68k_external_mutex);
   }
 }
@@ -596,8 +597,7 @@ tme_m68k_new(struct tme_m68k *ic, const char * const *args, const void *extra, c
   element->tme_element_connections_new = _tme_m68k_connections_new;
 
   /* calculate the instruction burst size: */
-  /* XXX TBD: */
-  ic->_tme_m68k_instruction_burst = 200;
+  ic->_tme_m68k_instruction_burst = 4096;
   ic->_tme_m68k_instruction_burst_remaining
     = ic->_tme_m68k_instruction_burst;
 

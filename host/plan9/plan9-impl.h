@@ -98,6 +98,13 @@ struct tme_plan9_display {
   struct { int buttons, x, y; } mouse_held[16];	/* the buttons' changes, and where they came, while the pointer was on its way to the corner */
   unsigned int mouse_held_count;
 
+  /* whether the guest's window system has the screen, so that the
+     mouse is passed on (see _tme_plan9_guest_ws): */
+  int guest_ws;
+  int map_console_seen;		/* a colour map of two colours or fewer came after one of more (SunOS's text console after the PROM) */
+  unsigned int map_colours;	/* the distinct colours of the last colour map */
+  unsigned long map_changed_ms;	/* when the colour map last changed */
+
   /* characters typed with no key down, waiting their turn: */
   tme_uint32_t chars[256];
   unsigned int chars_head, chars_len;
